@@ -45,7 +45,7 @@ crate-type = ["cdylib", "rlib"]
 base16 = { version = "0.2.1", default-features = false }
 # base64 = { version = "0.21.0", default-features = false }
 data-encoding = { version = "2.11.0", default-features = false }
-jiff = { version = "0.2.35", default-features = false, features = ["std"], optional = true }
+jiff = { version = "1.0.2", default-features = false, features = ["std"], optional = true }
 half = { version = "2.7.1", default-features = false, optional = true }
 clap = { version = "4.6", optional = true, features = ["derive"] }
 codespan-reporting = { version = "0.13.1", optional = true }
