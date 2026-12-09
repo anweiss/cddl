@@ -1,4 +1,7 @@
-use core::{convert::TryFrom, fmt};
+use core::{
+  convert::TryFrom,
+  fmt::{self, Write},
+};
 
 #[cfg(not(feature = "std"))]
 use alloc::borrow::Cow;
@@ -478,13 +481,26 @@ pub enum Numeric {
 impl fmt::Display for Value<'_> {
   fn fmt(&self, f: &mut fmt::Formatter) -> fmt::Result {
     match self {
-      Value::TEXT(text) => write!(f, "\"{}\"", text),
+      Value::TEXT(text) => fmt_text(f, text),
       Value::INT(i) => write!(f, "{}", i),
       Value::UINT(ui) => write!(f, "{}", ui),
       Value::FLOAT(float) => write!(f, "{}", float),
       Value::BYTE(bv) => write!(f, "{}", bv),
     }
   }
+}
+
+/// Writes a quoted text value, escaping `"` and `\` so the output parses back
+/// to the same value
+pub(crate) fn fmt_text(f: &mut fmt::Formatter, text: &str) -> fmt::Result {
+  f.write_char('"')?;
+  for c in text.chars() {
+    if c == '"' || c == '\\' {
+      f.write_char('\\')?;
+    }
+    f.write_char(c)?;
+  }
+  f.write_char('"')
 }
 
 impl<'a> From<&'a str> for Value<'a> {

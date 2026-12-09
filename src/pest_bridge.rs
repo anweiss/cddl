@@ -4764,6 +4764,22 @@ mod wasm_compat_tests {
   }
 
   #[test]
+  fn test_text_value_escapes_survive_printing() {
+    for input in [
+      r#"a = tstr .regexp "^\\d+$""#,
+      r#"a = "say \"hi\"""#,
+      r#"a = { "x\"y": uint }"#,
+    ] {
+      let cddl = cddl_from_pest_str(input).unwrap();
+      let printed = cddl.to_string();
+      let reparsed = cddl_from_pest_str(&printed)
+        .unwrap_or_else(|e| panic!("{:?} printed as {:?} fails to parse: {}", input, printed, e));
+      assert_eq!(printed.trim_end(), input);
+      assert_eq!(reparsed.to_string(), printed);
+    }
+  }
+
+  #[test]
   fn test_rfc9682_tag_type_expression() {
     // RFC 9682 Section 3.2: #6.<type>(content)
     let input = r#"ct-tag<content> = #6.<ct-tag-number>(content)
