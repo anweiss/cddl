@@ -5,7 +5,7 @@ pub mod parent;
 extern crate console_error_panic_hook;
 
 use crate::token::{
-  ByteValue, ControlOperator, RangeValue, SocketPlug, TagConstraint, Token, Value,
+  fmt_text, ByteValue, ControlOperator, RangeValue, SocketPlug, TagConstraint, Token, Value,
 };
 
 use core::{
@@ -1305,7 +1305,7 @@ impl fmt::Display for Type2<'_> {
       Type2::IntValue { value, .. } => write!(f, "{}", value),
       Type2::UintValue { value, .. } => write!(f, "{}", value),
       Type2::FloatValue { value, .. } => write!(f, "{}", value),
-      Type2::TextValue { value, .. } => write!(f, "\"{}\"", value),
+      Type2::TextValue { value, .. } => fmt_text(f, value),
       Type2::UTF8ByteString { value, .. } => write!(
         f,
         "'{}'",
