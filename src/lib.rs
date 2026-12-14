@@ -707,6 +707,9 @@ pub mod visitor;
 #[cfg(not(target_arch = "wasm32"))]
 mod parser_tests;
 
+#[cfg(all(test, feature = "_build-parser"))]
+mod hexfloat_tests;
+
 #[doc(inline)]
 pub use self::{
   parser::{cddl_from_str, Error},

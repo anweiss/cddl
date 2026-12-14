@@ -124,6 +124,15 @@ jobs:
       - name: Test CLI without additional-controls
         run: cargo +${{ matrix.rust_toolchain }} test --locked --no-default-features --features std,json,cbor,csv-validate --test cli
 
+      - name: Test hexadecimal floats without std
+        if: matrix.os == 'ubuntu-latest'
+        # Unit tests let Cargo link the no_std parser without building a cdylib.
+        run: |
+          for features in _build-parser _build-parser,ast-span; do
+            cargo +${{ matrix.rust_toolchain }} test --locked -p cddl --lib \
+              --no-default-features --features "$features" hexfloat_tests
+          done
+
   wasm-test-suite:
     name: wasm test suite
     runs-on: ubuntu-latest
