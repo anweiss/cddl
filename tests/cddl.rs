@@ -2,7 +2,9 @@
 #![cfg(feature = "additional-controls")]
 #![cfg(not(target_arch = "wasm32"))]
 
-use cddl::{parser, validate_json_from_str, validator::json};
+use cddl::parser;
+#[cfg(all(feature = "json", not(feature = "lsp")))]
+use cddl::{validate_json_from_str, validator::json};
 use std::fs;
 
 #[test]
@@ -27,6 +29,7 @@ fn verify_cddl_compiles() -> std::result::Result<(), String> {
 }
 
 #[test]
+#[cfg(all(feature = "json", not(feature = "lsp")))]
 fn verify_json_validation() -> json::Result {
   validate_json_from_str(
     &fs::read_to_string("tests/fixtures/cddl/reputon.cddl").unwrap(),
@@ -37,6 +40,7 @@ fn verify_json_validation() -> json::Result {
 
 /// Regression test for https://github.com/anweiss/cddl/issues/465
 #[test]
+#[cfg(all(feature = "json", not(feature = "lsp")))]
 fn validate_json_array_record_extra_elements() {
   let cddl_input = r#"thing = [a: tstr, b: int]"#;
 
@@ -120,6 +124,7 @@ hex_test = bstr .hex "test"
 /// Regression: type-domain string keys (`tstr => v`) in objects were rejected
 /// even when present, and `?`-marked ones rejected the spec-valid empty object
 #[test]
+#[cfg(all(feature = "json", not(feature = "lsp")))]
 fn validate_json_optional_type_domain_object_key() {
   // `?` permits the entry to be absent (RFC 8610 §3.2)
   validate_json_from_str(r#"m = { ? tstr => uint }"#, r#"{}"#, None).unwrap();
@@ -137,6 +142,7 @@ fn validate_json_optional_type_domain_object_key() {
 /// Regression: an object entry unmatched by any group member must be rejected
 /// as an unexpected key, even when no group member consumed any key at all
 #[test]
+#[cfg(all(feature = "json", not(feature = "lsp")))]
 fn validate_json_unexpected_entries_rejected() {
   validate_json_from_str(r#"m = { ? k: uint }"#, r#"{}"#, None).unwrap();
   validate_json_from_str(r#"m = { ? k: uint }"#, r#"{"k": 1}"#, None).unwrap();
@@ -147,6 +153,7 @@ fn validate_json_unexpected_entries_rejected() {
 /// Regression: `* any => any` (the RFC 8610 extension-point idiom) must
 /// permit unknown extra entries instead of rejecting them as unexpected keys
 #[test]
+#[cfg(all(feature = "json", not(feature = "lsp")))]
 fn validate_json_any_key_permits_extra_entries() {
   // Put the specific member before the extension point. RFC 8610 Appendix A
   // makes the leading wildcard form greedy; Section 3.5.3 identifies that
@@ -194,6 +201,7 @@ fn validate_json_any_key_permits_extra_entries() {
 /// `* any => any` extension member, and the error must name the value-type
 /// mismatch rather than anything about the `any` branch
 #[test]
+#[cfg(all(feature = "json", not(feature = "lsp")))]
 fn validate_json_any_key_does_not_rescue_cut_value_mismatch() {
   for schema in [
     r#"m = { k: uint, * any => any }"#,

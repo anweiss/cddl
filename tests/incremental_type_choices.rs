@@ -6,6 +6,7 @@
 
 #![cfg(feature = "std")]
 #![cfg(all(feature = "cbor", feature = "json"))]
+#![cfg(not(feature = "lsp"))]
 #![cfg(not(target_arch = "wasm32"))]
 
 use cddl::{cddl_from_str, validate_cbor_from_slice, validate_json_from_str};

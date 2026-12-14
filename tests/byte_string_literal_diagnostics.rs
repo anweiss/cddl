@@ -5,12 +5,15 @@
 use std::borrow::Cow;
 use std::fmt::Write;
 
-#[cfg(feature = "json")]
-#[cfg(feature = "additional-controls")]
+#[cfg(not(feature = "lsp"))]
+use cddl::validator::validate_cbor_from_slice;
+#[cfg(all(
+  feature = "json",
+  feature = "additional-controls",
+  not(feature = "lsp")
+))]
 use cddl::validator::validate_json_from_str;
-use cddl::{
-  ast::Type2, parser::cddl_from_str, token::ByteValue, validator::validate_cbor_from_slice,
-};
+use cddl::{ast::Type2, parser::cddl_from_str, token::ByteValue};
 
 #[test]
 fn decoded_byte_values_and_ast_nodes_render_as_cddl_literals() {
@@ -73,6 +76,7 @@ fn comments_inside_prefixed_byte_strings_are_ignored() {
 }
 
 #[test]
+#[cfg(not(feature = "lsp"))]
 fn non_utf8_byte_literal_mismatches_return_diagnostics() {
   for (literal, rendered) in [("h'AA'", "h'aa'"), ("b64'qg=='", "b64'qg'")] {
     let error = validate_cbor_from_slice(
@@ -94,6 +98,7 @@ fn non_utf8_byte_literal_mismatches_return_diagnostics() {
 }
 
 #[test]
+#[cfg(not(feature = "lsp"))]
 fn decoded_byte_literal_accepting_and_rejecting_controls() {
   for (literal, matching_cbor) in [
     ("h'AA'", b"\x41\xaa".as_slice()),
@@ -119,6 +124,7 @@ fn decoded_byte_literal_accepting_and_rejecting_controls() {
 }
 
 #[test]
+#[cfg(not(feature = "lsp"))]
 fn base64_alphabet_and_padding_variants_decode_identically() {
   for literal in ["b64'-_8='", "b64'-_8'", "b64'+/8='", "b64'+/8'"] {
     let schema = format!("m = {}", literal);
@@ -181,8 +187,11 @@ fn base64_literals_mixing_both_rfc_4648_alphabets_are_rejected() {
   }
 }
 
-#[cfg(feature = "json")]
-#[cfg(feature = "additional-controls")]
+#[cfg(all(
+  feature = "json",
+  feature = "additional-controls",
+  not(feature = "lsp")
+))]
 #[test]
 fn mixed_alphabet_rejection_is_shared_by_the_json_validator() {
   // The alphabet check lives in the parser, so CBOR and JSON validation
