@@ -727,6 +727,9 @@ const INLINE_UNWRAP: &str = "#inline-unwrap\0";
 const MAX_MAP_UNWRAP_DEPTH: usize = 32;
 
 #[cfg(any(feature = "json", feature = "cbor"))]
+const MAP_UNWRAP_DEPTH_ERROR: &str = "map unwrap recursion limit exceeded";
+
+#[cfg(any(feature = "json", feature = "cbor"))]
 fn map_unwrap_operand<'a, 'b>(
   entry: &'b ValueMemberKeyEntry<'a>,
 ) -> Option<(&'b Identifier<'a>, Option<&'b GenericArgs<'a>>)> {
@@ -937,7 +940,9 @@ impl<'s, 'a> MapUnwrapReachability<'s, 'a> {
 #[cfg(any(feature = "json", feature = "cbor"))]
 struct MapUnwrap<'a> {
   identity: String,
-  group: Cow<'a, Group<'a>>,
+  group: Option<Cow<'a, Group<'a>>>,
+  // Collected arms can still match, but a failed partial search is inconclusive.
+  limit: Option<&'static str>,
 }
 
 #[cfg(any(feature = "json", feature = "cbor"))]
@@ -968,11 +973,13 @@ impl<'a> MapUnwrap<'a> {
       .transpose()
       .map_err(|()| "generic argument resolution limit exceeded")?
       .unwrap_or_default();
-    let identity = generic_instantiation_key(&qualified_ident_key(ident), &args);
-    match Self::resolve_group(state.cddl, ident, &args)? {
-      Some(group) => Ok(Some(Self { identity, group })),
-      None if ident.ident == INLINE_UNWRAP => Err("map unwrap argument does not resolve to a map"),
-      None => Ok(None),
+    let target = Self::resolve_group(state.cddl, ident, &args)?;
+    if target.group.is_some() || target.limit.is_some() {
+      Ok(Some(target))
+    } else if ident.ident == INLINE_UNWRAP {
+      Err("map unwrap argument does not resolve to a group")
+    } else {
+      Ok(None)
     }
   }
 
@@ -980,7 +987,7 @@ impl<'a> MapUnwrap<'a> {
     cddl: &'a CDDL<'a>,
     name: &Identifier<'a>,
     args: &[Type1<'a>],
-  ) -> Result<Option<Cow<'a, Group<'a>>>, &'static str> {
+  ) -> Result<Self, &'static str> {
     let mut expansion = MapUnwrapExpansion {
       pending: Vec::new(),
       visited: HashMap::new(),
@@ -1015,18 +1022,22 @@ impl<'a> MapUnwrap<'a> {
         expansion.collect_groups(choice, depth, &mut groups);
       }
     }
-    match groups.len() {
-      0 => expansion.limited.map_or(Ok(None), Err),
-      1 => Ok(groups.pop()),
-      _ => Ok(Some(Cow::Owned(Group {
+    let group = match groups.len() {
+      0 | 1 => groups.pop(),
+      _ => Some(Cow::Owned(Group {
         #[cfg(feature = "ast-span")]
         span: groups[0].span,
         group_choices: groups
           .into_iter()
           .flat_map(|group| group.into_owned().group_choices)
           .collect(),
-      }))),
-    }
+      })),
+    };
+    Ok(Self {
+      identity: generic_instantiation_key(&qualified_ident_key(name), args),
+      group,
+      limit: expansion.limited,
+    })
   }
 
   fn recursion_marker(&self, state: &ValidationState<'a>, claimed: usize) -> String {
@@ -1112,7 +1123,7 @@ impl<'a> MapUnwrapExpansion<'a> {
   ) {
     match choice {
       Cow::Borrowed(choice) => match &choice.type2 {
-        Type2::Map { group, .. } => groups.push(Cow::Borrowed(group)),
+        Type2::Map { group, .. } | Type2::Array { group, .. } => groups.push(Cow::Borrowed(group)),
         Type2::ParenthesizedType { pt, .. } => self.pending.extend(
           pt.type_choices
             .iter()
@@ -1122,7 +1133,7 @@ impl<'a> MapUnwrapExpansion<'a> {
         _ => (),
       },
       Cow::Owned(choice) => match choice.type2 {
-        Type2::Map { group, .. } => groups.push(Cow::Owned(group)),
+        Type2::Map { group, .. } | Type2::Array { group, .. } => groups.push(Cow::Owned(group)),
         Type2::ParenthesizedType { pt, .. } => self.pending.extend(
           pt.type_choices
             .into_iter()

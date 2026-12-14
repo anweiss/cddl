@@ -16,7 +16,7 @@ use std::{
   fmt::{self, Write},
   sync::{
     atomic::{AtomicUsize, Ordering},
-    Arc, Mutex,
+    Arc, Mutex, OnceLock,
   },
 };
 
@@ -454,6 +454,7 @@ impl MapRuleDepth {
 struct MapReplayBudget {
   limit: usize,
   remaining: AtomicUsize,
+  unwrap_limit: OnceLock<&'static str>,
   #[cfg(test)]
   generic_input_copies: AtomicUsize,
 }
@@ -463,6 +464,7 @@ impl MapReplayBudget {
     Self {
       limit,
       remaining: AtomicUsize::new(limit),
+      unwrap_limit: OnceLock::new(),
       #[cfg(test)]
       generic_input_copies: AtomicUsize::new(0),
     }
@@ -1817,6 +1819,15 @@ impl<'a> JSONValidator<'a> {
     {
       return Ok(());
     }
+    if let Some(reason) = target.limit {
+      let _ = self.map_replay_budget.unwrap_limit.set(reason);
+      if target.group.is_none() && min != 0 {
+        self.add_error(reason.into());
+      }
+    }
+    let Some(group) = target.group.as_deref() else {
+      return Ok(());
+    };
     let marker = target.recursion_marker(&self.state, claimed);
     if self.state.visited_rules.contains(&marker) {
       if min != 0 {
@@ -1833,12 +1844,16 @@ impl<'a> JSONValidator<'a> {
       .count()
       == MAX_MAP_UNWRAP_DEPTH
     {
-      self.add_error("map unwrap recursion limit exceeded".into());
+      let _ = self
+        .map_replay_budget
+        .unwrap_limit
+        .set(MAP_UNWRAP_DEPTH_ERROR);
+      self.add_error(MAP_UNWRAP_DEPTH_ERROR.into());
       return Ok(());
     }
     let _depth = self.enter_map_rule()?;
     let scope = MapUnwrap::enter(&mut self.state, marker);
-    let result = self.visit_map_group_repetitions(min, max, |v| v.visit_group(&target.group));
+    let result = self.visit_map_group_repetitions(min, max, |v| v.visit_group(group));
     scope.restore(&mut self.state);
     result
   }
@@ -3100,6 +3115,9 @@ impl<'a> Validator<'a, '_, Error> for JSONValidator<'a> {
     }
 
     if !self.errors.is_empty() {
+      if let Some(reason) = self.map_replay_budget.unwrap_limit.get() {
+        return Err(Error::from_validator(self, (*reason).into()));
+      }
       return Err(Error::Validation(self.errors.clone()));
     }
 

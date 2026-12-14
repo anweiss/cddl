@@ -16,7 +16,7 @@ use std::{
   fmt::{self, Write},
   sync::{
     atomic::{AtomicUsize, Ordering},
-    Arc, Mutex,
+    Arc, Mutex, OnceLock,
   },
 };
 
@@ -32,6 +32,20 @@ use crate::validator::control::{
 pub type Result<T> = std::result::Result<(), Error<T>>;
 
 const MAX_MAP_UNWRAP_REPLAYS: usize = 4096;
+
+struct MapUnwrapBudget {
+  remaining: AtomicUsize,
+  limit: OnceLock<&'static str>,
+}
+
+impl Default for MapUnwrapBudget {
+  fn default() -> Self {
+    Self {
+      remaining: AtomicUsize::new(MAX_MAP_UNWRAP_REPLAYS),
+      limit: OnceLock::new(),
+    }
+  }
+}
 
 #[derive(Default)]
 struct MapUnwrapChoices {
@@ -275,7 +289,7 @@ pub struct CBORValidator<'a> {
   // must never determine whether a pair is available or accounted for.
   claimed_map_entries: Vec<usize>,
   map_unwrap_choices: Option<Arc<Mutex<MapUnwrapChoices>>>,
-  map_unwrap_budget: Arc<AtomicUsize>,
+  map_unwrap_budget: Arc<MapUnwrapBudget>,
   // Direct non-repeating claims used by physical-pair allocation. Each claim
   // retains the member context needed for transactional reassignment.
   single_entry_claims: Vec<SingleMapEntryClaim<'a>>,
@@ -406,7 +420,7 @@ impl<'a> CBORValidator<'a> {
       cut_value: None,
       claimed_map_entries: Vec::new(),
       map_unwrap_choices: None,
-      map_unwrap_budget: Arc::new(AtomicUsize::new(MAX_MAP_UNWRAP_REPLAYS)),
+      map_unwrap_budget: Arc::default(),
       single_entry_claims: Vec::new(),
       active_single_entry_claim: None,
       probing_single_entry_assignment: false,
@@ -434,7 +448,7 @@ impl<'a> CBORValidator<'a> {
       cut_value: None,
       claimed_map_entries: Vec::new(),
       map_unwrap_choices: None,
-      map_unwrap_budget: Arc::new(AtomicUsize::new(MAX_MAP_UNWRAP_REPLAYS)),
+      map_unwrap_budget: Arc::default(),
       single_entry_claims: Vec::new(),
       active_single_entry_claim: None,
       probing_single_entry_assignment: false,
@@ -462,7 +476,7 @@ impl<'a> CBORValidator<'a> {
       cut_value: None,
       claimed_map_entries: Vec::new(),
       map_unwrap_choices: None,
-      map_unwrap_budget: Arc::new(AtomicUsize::new(MAX_MAP_UNWRAP_REPLAYS)),
+      map_unwrap_budget: Arc::default(),
       single_entry_claims: Vec::new(),
       active_single_entry_claim: None,
       probing_single_entry_assignment: false,
@@ -490,7 +504,7 @@ impl<'a> CBORValidator<'a> {
       cut_value: None,
       claimed_map_entries: Vec::new(),
       map_unwrap_choices: None,
-      map_unwrap_budget: Arc::new(AtomicUsize::new(MAX_MAP_UNWRAP_REPLAYS)),
+      map_unwrap_budget: Arc::default(),
       single_entry_claims: Vec::new(),
       active_single_entry_claim: None,
       probing_single_entry_assignment: false,
@@ -2260,6 +2274,15 @@ impl<'a> CBORValidator<'a> {
     {
       return Ok(());
     }
+    if let Some(reason) = target.limit {
+      let _ = self.map_unwrap_budget.limit.set(reason);
+      if target.group.is_none() && min != 0 {
+        self.add_error(reason.into());
+      }
+    }
+    let Some(group) = target.group.as_deref() else {
+      return Ok(());
+    };
     let marker = target.recursion_marker(&self.state, claimed);
     if self.state.visited_rules.contains(&marker) {
       if min != 0 {
@@ -2276,11 +2299,12 @@ impl<'a> CBORValidator<'a> {
       .count()
       == MAX_MAP_UNWRAP_DEPTH
     {
-      self.add_error("map unwrap recursion limit exceeded".into());
+      let _ = self.map_unwrap_budget.limit.set(MAP_UNWRAP_DEPTH_ERROR);
+      self.add_error(MAP_UNWRAP_DEPTH_ERROR.into());
       return Ok(());
     }
     let scope = MapUnwrap::enter(&mut self.state, marker);
-    let result = self.visit_map_group_with_occurrence(min, max, |v| v.visit_group(&target.group));
+    let result = self.visit_map_group_with_occurrence(min, max, |v| v.visit_group(group));
     scope.restore(&mut self.state);
     result
   }
@@ -2908,6 +2932,7 @@ impl<'a> CBORValidator<'a> {
       drop(choices);
       if self
         .map_unwrap_budget
+        .remaining
         .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |remaining| {
           remaining.checked_sub(1)
         })
@@ -2956,7 +2981,7 @@ where
 {
   fn validate(&mut self) -> std::result::Result<(), cbor::Error<T>> {
     self.map_unwrap_choices = None;
-    self.map_unwrap_budget = Arc::new(AtomicUsize::new(MAX_MAP_UNWRAP_REPLAYS));
+    self.map_unwrap_budget = Arc::default();
     self.numeric_target_checks = Arc::default();
     self.numeric_probe_recursions = Arc::default();
     self.controller_domain_checks = Arc::default();
@@ -2982,6 +3007,9 @@ where
     }
 
     if !self.errors.is_empty() {
+      if let Some(reason) = self.map_unwrap_budget.limit.get() {
+        return Err(Error::from_validator(self, (*reason).into()));
+      }
       return Err(Error::Validation(self.errors.clone()));
     }
 
@@ -7292,7 +7320,10 @@ mod tests {
     );
     Validator::<Error<std::io::Error>>::validate(&mut validator).unwrap();
     assert_eq!(
-      validator.map_unwrap_budget.load(Ordering::Relaxed),
+      validator
+        .map_unwrap_budget
+        .remaining
+        .load(Ordering::Relaxed),
       MAX_MAP_UNWRAP_REPLAYS
     );
   }
@@ -7310,7 +7341,10 @@ mod tests {
     for _ in 0..2 {
       Validator::<Error<std::io::Error>>::validate(&mut validator).unwrap();
       assert_eq!(
-        validator.map_unwrap_budget.load(Ordering::Relaxed),
+        validator
+          .map_unwrap_budget
+          .remaining
+          .load(Ordering::Relaxed),
         MAX_MAP_UNWRAP_REPLAYS - 1
       );
     }

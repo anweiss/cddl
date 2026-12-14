@@ -5,7 +5,7 @@
   not(target_arch = "wasm32")
 ))]
 
-fn check(schema: &str, data: &str, valid: bool) {
+fn results(schema: &str, data: &str) -> [Result<(), String>; 2] {
   let value: serde_json::Value = serde_json::from_str(data).unwrap();
   let mut cbor = Vec::new();
   ciborium::into_writer(&value, &mut cbor).unwrap();
@@ -21,8 +21,23 @@ fn check(schema: &str, data: &str, valid: bool) {
     #[cfg(feature = "additional-controls")]
     None,
   );
-  assert_eq!(json_result.is_ok(), valid, "{schema}: {json_result:?}");
-  assert_eq!(cbor_result.is_ok(), valid, "{schema}: {cbor_result:?}");
+  [
+    json_result.map_err(|error| error.to_string()),
+    cbor_result.map_err(|error| error.to_string()),
+  ]
+}
+
+fn check(schema: &str, data: &str, valid: bool) {
+  for result in results(schema, data) {
+    assert_eq!(result.is_ok(), valid, "{schema}: {result:?}");
+  }
+}
+
+fn check_limit(schema: &str, data: &str, expected: &str) {
+  for result in results(schema, data) {
+    let error = result.unwrap_err();
+    assert!(error.contains(expected), "{}: {}", schema, error);
+  }
 }
 
 #[test]
@@ -37,6 +52,8 @@ fn unwrap_contributes_members_to_the_outer_map() {
     "r = { ~m, b: int }\nm = { a: tstr }",
     "r = { b: int, ~m }\nm = another\nanother = { a: tstr }",
     "r = { b: int, ~m<tstr> }\nm<T> = { a: T }",
+    "r = { b: int, ~m }\nm = [a: tstr]",
+    "r = { b: int, ~m<tstr> }\nm<T> = [a: T]",
   ] {
     check(schema, r#"{"a":"x","b":1}"#, true);
     check(schema, r#"{"a":1,"b":1}"#, false);
@@ -192,8 +209,10 @@ fn unwrap_retries_choices_with_required_siblings() {
 #[test]
 fn unwrap_repetition_keeps_claimed_entries() {
   for occurrence in ["?", "*", "+", "1*2"] {
-    let conflicting = format!("r = {{ {occurrence} ~m, a: int }}\nm = {{ tstr => int }}");
-    check(&conflicting, r#"{"a":1}"#, false);
+    for operand in ["~m", "(~m,)"] {
+      let conflicting = format!("r = {{ {occurrence} {operand}, a: int }}\nm = {{ tstr => int }}");
+      check(&conflicting, r#"{"a":1}"#, false);
+    }
     check(
       &format!("r = {{ {occurrence} ~m, a: int }}\nm = {{ b: int }}"),
       r#"{"b":2,"a":1}"#,
@@ -234,6 +253,26 @@ fn unwrap_recursion_can_continue_after_consuming_map_members() {
     schema,
     &serde_json::Value::Object(entries).to_string(),
     true,
+  );
+}
+
+#[test]
+fn unwrap_reports_limited_search_only_when_no_alternative_matches() {
+  let entries: serde_json::Map<String, serde_json::Value> = (0..33)
+    .map(|index| (format!("key{index}"), index.into()))
+    .collect();
+  let data = serde_json::Value::Object(entries).to_string();
+  let limited = "r = { ~m }\nm = { tstr => uint, ? ~m }";
+  check_limit(limited, &data, "map unwrap recursion limit exceeded");
+  let fallback = "r = { ~m // + tstr => uint }\nm = { tstr => uint, ? ~m }";
+  check(fallback, &data, true);
+
+  let aliases = "r = { ~m<int> }\nm<T> = m<[T]> / { a: T }";
+  check(aliases, r#"{"a":[1]}"#, true);
+  check_limit(
+    aliases,
+    r#"{"a":"x"}"#,
+    "map unwrap generic alias depth limit exceeded",
   );
 }
 
