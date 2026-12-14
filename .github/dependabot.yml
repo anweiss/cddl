@@ -6,41 +6,34 @@ updates:
       interval: 'weekly'
     cooldown:
       default-days: 7
+    groups:
+      pest:
+        patterns:
+          - 'pest'
+          - 'pest_*'
   - package-ecosystem: 'npm'
-    directory: '/'
+    directories:
+      - '/'
+      - '/www'
+      - '/cddl-lsp'
+      - '/cddl-lsp/client'
+      - '/cddl-lsp/server'
     schedule:
       interval: 'weekly'
     cooldown:
       default-days: 7
     groups:
+      shared-manifests:
+        group-by: dependency-name
+        patterns:
+          - '@types/node'
+          - 'typescript'
+          - 'webpack'
+          - 'webpack-cli'
       vitest:
         patterns:
           - 'vitest'
           - '@vitest/*'
-  - package-ecosystem: 'npm'
-    directory: '/www'
-    schedule:
-      interval: 'weekly'
-    cooldown:
-      default-days: 7
-  - package-ecosystem: 'npm'
-    directory: '/cddl-lsp'
-    schedule:
-      interval: 'weekly'
-    cooldown:
-      default-days: 7
-  - package-ecosystem: 'npm'
-    directory: '/cddl-lsp/client'
-    schedule:
-      interval: 'weekly'
-    cooldown:
-      default-days: 7
-  - package-ecosystem: 'npm'
-    directory: '/cddl-lsp/server'
-    schedule:
-      interval: 'weekly'
-    cooldown:
-      default-days: 7
   - package-ecosystem: 'pip'
     directory: '/'
     schedule:
