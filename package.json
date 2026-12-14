@@ -19,7 +19,7 @@
     "check:bundle": "node scripts/check-bundle.mjs",
     "check:security": "node scripts/check-security.mjs",
     "quality": "npm run lint && npm run typecheck && npm run format:check && npm run check:files && npm run check:docs && npm run check:dependencies && npm run check:versions && npm run check:complexity && npm run check:duplicates",
-    "build:wasm": "wasm-pack build --target web --out-dir pkg -- --locked && npm --prefix cddl-lsp run wasm",
+    "build:wasm": "wasm-pack build --target web --profile web-release --no-opt --out-dir pkg -- --locked && npm --prefix cddl-lsp run wasm",
     "build:lsp": "npm --prefix cddl-lsp run compile",
     "build:playground": "node scripts/build-playground.mjs",
     "profile": "node --cpu-prof --cpu-prof-dir=reports scripts/profile.mjs",

@@ -4,7 +4,7 @@
   "description": "Parser for the Concise data definition language (CDDL)",
   "main": "index.js",
   "scripts": {
-    "wasm-build": "cd .. && wasm-pack build --target web --out-dir pkg -- --locked",
+    "wasm-build": "cd .. && wasm-pack build --target web --profile web-release --no-opt --out-dir pkg -- --locked",
     "prebuild": "npm run wasm-build",
     "build": "webpack --config webpack.config.prod.js",
     "prestart": "npm run wasm-build",
