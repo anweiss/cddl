@@ -28,6 +28,8 @@ use crate::{
   visitor::Visitor,
 };
 
+#[cfg(any(feature = "json", feature = "cbor"))]
+use std::borrow::Cow;
 use std::collections::{HashMap, HashSet};
 use std::convert::TryFrom;
 use std::error::Error;
@@ -717,10 +719,13 @@ pub fn unwrap_rule_from_ident<'a>(cddl: &'a CDDL, ident: &Identifier) -> Option<
 }
 
 #[cfg(any(feature = "json", feature = "cbor"))]
+const MAP_UNWRAP_MARKER: &str = "#map-unwrap\0";
+
+#[cfg(any(feature = "json", feature = "cbor"))]
 struct MapUnwrap<'a, 'e> {
   rule: &'a Rule<'a>,
   name: &'a Identifier<'a>,
-  group: &'a Group<'a>,
+  group: Cow<'a, Group<'a>>,
   args: Option<&'e GenericArgs<'a>>,
 }
 
@@ -748,48 +753,78 @@ impl<'a, 'e> MapUnwrap<'a, 'e> {
     else {
       return None;
     };
-    let mut name = ident;
-    let mut visited = HashSet::new();
-    while visited.insert(qualified_ident_key(name)) {
-      let rule = rule_from_ident(cddl, name)?;
-      let Rule::Type { rule: target, .. } = rule else {
-        return None;
-      };
-      let [choice] = target.value.type_choices.as_slice() else {
-        return None;
-      };
-      if choice.type1.operator.is_some() {
-        return None;
+    let rule = rule_from_ident(cddl, ident)?;
+    let Rule::Type { rule: target, .. } = rule else {
+      return None;
+    };
+    Some(Self {
+      rule,
+      name: &target.name,
+      group: Self::resolve_group(cddl, ident)?,
+      args: generic_args.as_ref(),
+    })
+  }
+
+  fn resolve_group(cddl: &'a CDDL<'a>, name: &Identifier<'a>) -> Option<Cow<'a, Group<'a>>> {
+    let mut visited = HashSet::from([qualified_ident_key(name)]);
+    let mut choices = Vec::new();
+    let mut groups = Vec::new();
+    Self::push_choices(cddl, name, &mut choices);
+    while let Some(choice) = choices.pop() {
+      if choice.operator.is_some() {
+        continue;
       }
-      match &choice.type1.type2 {
-        Type2::Map { group, .. } => {
-          return Some(Self {
-            rule,
-            name: &target.name,
-            group,
-            args: generic_args.as_ref(),
-          });
-        }
+      match &choice.type2 {
+        Type2::Map { group, .. } => groups.push(group),
         Type2::Typename {
           ident,
           generic_args: None,
           ..
-        } if generic_args.is_none() => name = ident,
-        _ => return None,
+        } if visited.insert(qualified_ident_key(ident)) => {
+          Self::push_choices(cddl, ident, &mut choices);
+        }
+        Type2::ParenthesizedType { pt, .. } => {
+          choices.extend(pt.type_choices.iter().rev().map(|choice| &choice.type1));
+        }
+        _ => {}
       }
     }
-    None
+    let first = *groups.first()?;
+    if groups.len() == 1 {
+      return Some(Cow::Borrowed(first));
+    }
+    Some(Cow::Owned(Group {
+      group_choices: groups
+        .iter()
+        .flat_map(|group| group.group_choices.iter().cloned())
+        .collect(),
+      #[cfg(feature = "ast-span")]
+      span: first.span,
+    }))
   }
 
-  fn enter(&self, state: &mut ValidationState<'a>) -> Result<MapUnwrapScope<'a>, &'static str> {
-    let marker = format!(
-      "#map-unwrap\0{}\0{}",
+  fn push_choices(cddl: &'a CDDL<'a>, name: &Identifier<'a>, out: &mut Vec<&'a Type1<'a>>) {
+    out.extend(
+      type_choice_types_from_ident(cddl, name)
+        .into_iter()
+        .rev()
+        .flat_map(|ty| ty.type_choices.iter().rev().map(|choice| &choice.type1)),
+    );
+  }
+
+  fn recursion_marker(&self, state: &ValidationState<'a>, claimed: usize) -> String {
+    format!(
+      "{MAP_UNWRAP_MARKER}{}\0{}\0{claimed}",
       qualified_ident_key(self.name),
       state.data_location
-    );
-    if state.visited_rules.contains(&marker) {
-      return Err("recursive map unwrap at the same map");
-    }
+    )
+  }
+
+  fn enter(
+    &self,
+    state: &mut ValidationState<'a>,
+    marker: String,
+  ) -> Result<MapUnwrapScope<'a>, &'static str> {
     let mut scope = MapUnwrapScope {
       marker,
       eval: state.eval_generic_rule,

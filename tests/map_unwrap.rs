@@ -1,4 +1,9 @@
-#![cfg(all(feature = "json", feature = "cbor", not(target_arch = "wasm32")))]
+#![cfg(all(
+  feature = "json",
+  feature = "cbor",
+  not(feature = "lsp"),
+  not(target_arch = "wasm32")
+))]
 
 fn check(schema: &str, data: &str, valid: bool) {
   let value: serde_json::Value = serde_json::from_str(data).unwrap();
@@ -72,6 +77,43 @@ fn unwrap_occurrence_and_generic_bindings_are_local_to_the_group() {
     r#"{"a":"x","nested":{"a":"x"},"tail":true}"#,
     false,
   );
+}
+
+#[test]
+fn unwrap_counts_complete_group_repetitions() {
+  let schema = "r = { 2*2 ~m }\nm = { tstr => int }";
+  check(schema, r#"{}"#, false);
+  check(schema, r#"{"a":1}"#, false);
+  check(schema, r#"{"a":1,"b":2}"#, true);
+  check(schema, r#"{"a":1,"b":2,"c":3}"#, false);
+  check("r = { 2*2 ~m }\nm = {}", r#"{}"#, true);
+}
+
+#[test]
+fn unwrap_resolves_named_type_extensions() {
+  for schema in [
+    "r = { ~m }\nm = { a: tstr }\nm /= {}",
+    "r = { ~m }\nm = {}\nm /= { a: tstr }",
+    "r = { ~m }\nm = another\nm /= {}\nanother = { a: tstr }",
+  ] {
+    check(schema, r#"{}"#, true);
+    check(schema, r#"{"a":"x"}"#, true);
+    check(schema, r#"{"a":1}"#, false);
+  }
+
+  let schema = "r = { ~m, b: tstr }\nm = { b: tstr }\nm /= { a: tstr }";
+  check(schema, r#"{"a":"x","b":"y"}"#, true);
+  let schema = "r = { ~m, b: tstr }\nm = { b: tstr }\nm /= {}";
+  check(schema, r#"{"b":"y"}"#, true);
+}
+
+#[test]
+fn unwrap_recursion_can_continue_after_consuming_map_members() {
+  let schema = "r = { ~m }\nm = { tstr => uint, ? ~m }";
+  check(schema, r#"{"a":1,"b":2}"#, true);
+  check(schema, r#"{"a":1,"b":"x"}"#, false);
+  check("r = { ? ~m }\nm = { ~m }", r#"{}"#, true);
+  check("r = { ~m }\nm = { ~m }", r#"{}"#, false);
 }
 
 #[test]

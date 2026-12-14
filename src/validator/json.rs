@@ -1055,13 +1055,7 @@ impl<'a> JSONValidator<'a> {
   fn visit_closed_group_entry(&mut self, entry: &GroupEntry<'a>) -> visitor::Result<Error> {
     if let (GroupEntry::ValueMemberKey { ge, .. }, Value::Object(_)) = (entry, self.json.as_ref()) {
       if let Some(target) = MapUnwrap::from_entry(self.state.cddl, ge) {
-        let _depth = self.enter_map_rule()?;
-        let scope = target
-          .enter(&mut self.state)
-          .map_err(|reason| Error::from_validator(self, reason.to_string()))?;
-        let result = self.visit_inline_group_entry(ge.occur.as_ref(), target.group);
-        scope.restore(&mut self.state);
-        return result;
+        return self.visit_map_unwrap(&target, ge.occur.as_ref());
       }
       if let Some((key_type, alternatives, is_cut)) = choice_member_key(&self.state, ge) {
         return self.visit_choice_key_entry(ge, key_type, &alternatives, is_cut);
@@ -1796,7 +1790,44 @@ impl<'a> JSONValidator<'a> {
     result
   }
 
-  fn visit_zero_minimum_group<F>(&mut self, max: Option<usize>, mut visit: F) -> Result
+  fn visit_map_unwrap(
+    &mut self,
+    target: &MapUnwrap<'a, '_>,
+    occurrence: Option<&Occurrence<'a>>,
+  ) -> Result {
+    let (min, max) = occurrence_bounds(occurrence.map(|o| o.occur));
+    if max == Some(0) && min == 0 {
+      return Ok(());
+    }
+    let marker = target.recursion_marker(&self.state, self.claimed_map_key_count());
+    if self.state.visited_rules.contains(&marker) {
+      if min != 0 {
+        self.add_error("recursive map unwrap without consuming a map entry".into());
+      }
+      return Ok(());
+    }
+    let _depth = self.enter_map_rule()?;
+    let scope = target
+      .enter(&mut self.state, marker)
+      .map_err(|reason| Error::from_validator(self, reason.to_string()))?;
+    let result = self.visit_map_group_repetitions(min, max, |v| v.visit_group(&target.group));
+    scope.restore(&mut self.state);
+    result
+  }
+
+  fn visit_zero_minimum_group<F>(&mut self, max: Option<usize>, visit: F) -> Result
+  where
+    F: FnMut(&mut Self) -> Result,
+  {
+    self.visit_map_group_repetitions(0, max, visit)
+  }
+
+  fn visit_map_group_repetitions<F>(
+    &mut self,
+    min: usize,
+    max: Option<usize>,
+    mut visit: F,
+  ) -> Result
   where
     F: FnMut(&mut Self) -> Result,
   {
@@ -1814,13 +1845,25 @@ impl<'a> JSONValidator<'a> {
         return Err(error);
       }
       if self.errors.len() > checkpoint.errors.len() {
-        self.rollback_optional_map_checkpoint(checkpoint);
-        break;
+        if count >= min {
+          self.rollback_optional_map_checkpoint(checkpoint);
+        } else {
+          let errors = self.errors.split_off(checkpoint.errors.len());
+          self.rollback_optional_map_checkpoint(checkpoint);
+          self.errors.extend(errors);
+        }
+        self.state.occurrence = prior_occurrence;
+        return Ok(());
       }
       count += 1;
       if self.claimed_map_key_count() <= consumed {
-        break;
+        // A successful empty group can meet the remaining minimum.
+        self.state.occurrence = prior_occurrence;
+        return Ok(());
       }
+    }
+    if count < min {
+      self.add_error(format!("expected at least {min} map group occurrences"));
     }
     self.state.occurrence = prior_occurrence;
     Ok(())
