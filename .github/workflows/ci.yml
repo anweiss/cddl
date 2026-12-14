@@ -120,9 +120,9 @@ jobs:
       - name: Test CLI without additional-controls
         run: cargo +${{ matrix.rust_toolchain }} test --locked --no-default-features --features std,json,cbor,csv-validate --test cli
 
-      - name: Check native tests with the LSP feature
+      - name: Run native tests with the LSP feature
         if: matrix.os == 'ubuntu-latest'
-        run: cargo +${{ matrix.rust_toolchain }} check --locked -p cddl --tests --features lsp
+        run: cargo +${{ matrix.rust_toolchain }} test --locked -p cddl --tests --features lsp
 
   wasm-test-suite:
     name: wasm test suite
