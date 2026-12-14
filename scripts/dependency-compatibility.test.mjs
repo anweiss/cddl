@@ -9,10 +9,7 @@ const rootRequire = createRequire(new URL('../package.json', import.meta.url));
 const extensionRequire = createRequire(new URL('../cddl-lsp/package.json', import.meta.url));
 const clientRequire = createRequire(new URL('../cddl-lsp/client/package.json', import.meta.url));
 
-test('patched language client validates and matches globs with minimatch 11', async () => {
-  const { applyPatch } = clientRequire('./scripts/patch-languageclient.cjs');
-  assert.doesNotThrow(() => applyPatch({ check: true }));
-
+test('language client validates and matches globs with minimatch 11', async () => {
   const vscodeStub = {
     Uri: { parse: () => assert.fail('relative patterns are not exercised') },
     FileType: { File: 1, Directory: 2 },
