@@ -108,12 +108,63 @@ fn unwrap_resolves_named_type_extensions() {
 }
 
 #[test]
+fn unwrap_resolves_generic_aliases_in_their_defining_scope() {
+  for schema in [
+    "r = { ~m }\nm = { a: tstr } / n<int>\nn<T> = { b: T }",
+    "r = { ~m<int> }\nm<T> = n<T>\nn<U> = { b: U }",
+    "r = { ~outer<inner> }\nouter<T> = { ~T }\ninner = { b: int }",
+    "r = { ~m<tstr> }\nm<T> = n\nn = { b: T }\nT = int",
+    "r = { ~m }\nm /= { b: int }",
+    "r = { ~m<bool> }\nm<T> = { ~m<int> } / { b: T }",
+  ] {
+    check(schema, r#"{"b":1}"#, true);
+    check(schema, r#"{"b":"x"}"#, false);
+  }
+}
+
+#[test]
+fn unwrap_retries_choices_and_repetitions_with_required_siblings() {
+  check(
+    "r = { ~m, b: tstr }\nm = { (b: tstr // a: tstr) }",
+    r#"{"a":"x","b":"y"}"#,
+    true,
+  );
+  check(
+    "r = { ~m, b: tstr }\nm = { g<tstr> }\ng<T> = (b: T // a: T)",
+    r#"{"a":"x","b":"y"}"#,
+    true,
+  );
+  check("r = { ~m // a: int }\nm = {}", r#"{"a":1}"#, true);
+  for occurrence in ["?", "*", "+", "1*2"] {
+    check(
+      &format!("r = {{ {occurrence} ~m, a: int }}\nm = {{ tstr => int }}"),
+      r#"{"b":2,"a":1}"#,
+      true,
+    );
+  }
+  check(
+    "r = { * ~m, a: int }\nm = { tstr => int }",
+    r#"{"a":1}"#,
+    true,
+  );
+}
+
+#[test]
 fn unwrap_recursion_can_continue_after_consuming_map_members() {
   let schema = "r = { ~m }\nm = { tstr => uint, ? ~m }";
   check(schema, r#"{"a":1,"b":2}"#, true);
   check(schema, r#"{"a":1,"b":"x"}"#, false);
   check("r = { ? ~m }\nm = { ~m }", r#"{}"#, true);
   check("r = { ~m }\nm = { ~m }", r#"{}"#, false);
+
+  let entries: serde_json::Map<String, serde_json::Value> = (0..32)
+    .map(|index| (format!("key{index}"), index.into()))
+    .collect();
+  check(
+    schema,
+    &serde_json::Value::Object(entries).to_string(),
+    true,
+  );
 }
 
 #[test]

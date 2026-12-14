@@ -14,7 +14,10 @@ use std::{
   collections::{HashMap, HashSet},
   convert::TryFrom,
   fmt::{self, Write},
-  sync::{Arc, Mutex},
+  sync::{
+    atomic::{AtomicUsize, Ordering},
+    Arc, Mutex,
+  },
 };
 
 use super::cbor_value::{decode_cbor, has_duplicate_text_keys, Value};
@@ -28,20 +31,24 @@ use crate::validator::control::{
 /// cbor validation Result
 pub type Result<T> = std::result::Result<(), Error<T>>;
 
-const MAX_MAP_UNWRAP_DEPTH: usize = 32;
 const MAX_MAP_UNWRAP_REPLAYS: usize = 4096;
 
 #[derive(Default)]
 struct MapUnwrapChoices {
   path: Vec<usize>,
   widths: Vec<usize>,
+  suppressed: bool,
+  saw_unwrap: bool,
 }
 
 impl MapUnwrapChoices {
-  fn select(&mut self, width: usize) -> usize {
+  fn select(&mut self, width: usize) -> Option<usize> {
+    if self.suppressed || width < 2 {
+      return None;
+    }
     let index = self.widths.len();
     self.widths.push(width);
-    self.path.get(index).copied().unwrap_or(0)
+    Some(self.path.get(index).copied().unwrap_or(0))
   }
 
   fn advance(&mut self) -> bool {
@@ -268,6 +275,7 @@ pub struct CBORValidator<'a> {
   // must never determine whether a pair is available or accounted for.
   claimed_map_entries: Vec<usize>,
   map_unwrap_choices: Option<Arc<Mutex<MapUnwrapChoices>>>,
+  map_unwrap_budget: Arc<AtomicUsize>,
   // Direct non-repeating claims used by physical-pair allocation. Each claim
   // retains the member context needed for transactional reassignment.
   single_entry_claims: Vec<SingleMapEntryClaim<'a>>,
@@ -398,6 +406,7 @@ impl<'a> CBORValidator<'a> {
       cut_value: None,
       claimed_map_entries: Vec::new(),
       map_unwrap_choices: None,
+      map_unwrap_budget: Arc::new(AtomicUsize::new(MAX_MAP_UNWRAP_REPLAYS)),
       single_entry_claims: Vec::new(),
       active_single_entry_claim: None,
       probing_single_entry_assignment: false,
@@ -425,6 +434,7 @@ impl<'a> CBORValidator<'a> {
       cut_value: None,
       claimed_map_entries: Vec::new(),
       map_unwrap_choices: None,
+      map_unwrap_budget: Arc::new(AtomicUsize::new(MAX_MAP_UNWRAP_REPLAYS)),
       single_entry_claims: Vec::new(),
       active_single_entry_claim: None,
       probing_single_entry_assignment: false,
@@ -452,6 +462,7 @@ impl<'a> CBORValidator<'a> {
       cut_value: None,
       claimed_map_entries: Vec::new(),
       map_unwrap_choices: None,
+      map_unwrap_budget: Arc::new(AtomicUsize::new(MAX_MAP_UNWRAP_REPLAYS)),
       single_entry_claims: Vec::new(),
       active_single_entry_claim: None,
       probing_single_entry_assignment: false,
@@ -479,6 +490,7 @@ impl<'a> CBORValidator<'a> {
       cut_value: None,
       claimed_map_entries: Vec::new(),
       map_unwrap_choices: None,
+      map_unwrap_budget: Arc::new(AtomicUsize::new(MAX_MAP_UNWRAP_REPLAYS)),
       single_entry_claims: Vec::new(),
       active_single_entry_claim: None,
       probing_single_entry_assignment: false,
@@ -1642,15 +1654,20 @@ impl<'a> CBORValidator<'a> {
     Some(entry)
   }
 
-  /// Create a validator copy that shares recursion and proof-cache state.
-  fn new_with_recursion_state(&self, cbor: Value) -> CBORValidator<'a> {
+  fn new_child_validator(&self, cbor: Value) -> CBORValidator<'a> {
     #[cfg(all(feature = "additional-controls", target_arch = "wasm32"))]
     let mut cv = CBORValidator::new(self.state.cddl, cbor, self.state.enabled_features.clone());
     #[cfg(all(feature = "additional-controls", not(target_arch = "wasm32")))]
     let mut cv = CBORValidator::new(self.state.cddl, cbor, self.state.enabled_features);
     #[cfg(not(feature = "additional-controls"))]
     let mut cv = CBORValidator::new(self.state.cddl, cbor);
+    cv.map_unwrap_budget = Arc::clone(&self.map_unwrap_budget);
+    cv
+  }
 
+  /// Create a validator copy that shares recursion and proof-cache state.
+  fn new_with_recursion_state(&self, cbor: Value) -> CBORValidator<'a> {
+    let mut cv = self.new_child_validator(cbor);
     cv.state.generic_rules = self.state.generic_rules.clone();
     cv.state.eval_generic_rule = self.state.eval_generic_rule;
     cv.state.visited_rules = self.state.visited_rules.clone();
@@ -2154,6 +2171,7 @@ impl<'a> CBORValidator<'a> {
     &mut self,
     min: usize,
     max: Option<usize>,
+    replay: bool,
     mut visit: F,
   ) -> visitor::Result<Error<T>>
   where
@@ -2182,6 +2200,10 @@ impl<'a> CBORValidator<'a> {
         // re-visiting the same input.
         return Ok(());
       }
+      if replay && matched >= min && self.planned_map_choice(2) == Some(1) {
+        *self = checkpoint;
+        return Ok(());
+      }
       matched += 1;
     }
     if matched < min {
@@ -2190,39 +2212,33 @@ impl<'a> CBORValidator<'a> {
     Ok(())
   }
 
-  fn visit_unwrapped_group<T: std::fmt::Debug + 'static>(
-    &mut self,
-    group: &Group<'a>,
-  ) -> visitor::Result<Error<T>>
-  where
-    cbor::Error<T>: From<cbor::Error<std::io::Error>>,
-  {
-    if let Some(search) = &self.map_unwrap_choices {
-      if group.group_choices.len() > 1 {
-        let index = search
-          .lock()
-          .expect("map unwrap choices lock")
-          .select(group.group_choices.len());
-        self.state.is_multi_group_choice = true;
-        return self.visit_group_choice(&group.group_choices[index]);
-      }
-    }
-    self.visit_group(group)
+  fn planned_map_choice(&self, width: usize) -> Option<usize> {
+    self
+      .map_unwrap_choices
+      .as_ref()?
+      .lock()
+      .expect("map unwrap choices lock")
+      .select(width)
   }
 
   fn visit_map_unwrap<T: std::fmt::Debug + 'static>(
     &mut self,
-    target: &MapUnwrap<'a, '_>,
+    target: &MapUnwrap<'a>,
     occurrence: Option<&Occurrence<'a>>,
   ) -> visitor::Result<Error<T>>
   where
     cbor::Error<T>: From<cbor::Error<std::io::Error>>,
   {
     let (min, max) = occurrence_bounds(occurrence.map(|o| o.occur));
-    if max == Some(0) && min == 0 {
+    if let Some(search) = &self.map_unwrap_choices {
+      search.lock().expect("map unwrap choices lock").saw_unwrap = true;
+    }
+    let claimed = self.claimed_map_entries.len();
+    if min == 0 && (max == Some(0) || matches!(&self.cbor, Value::Map(map) if map.len() == claimed))
+    {
       return Ok(());
     }
-    let marker = target.recursion_marker(&self.state, self.claimed_map_entries.len());
+    let marker = target.recursion_marker(&self.state, claimed);
     if self.state.visited_rules.contains(&marker) {
       if min != 0 {
         self.add_error("recursive map unwrap without consuming a map entry".into());
@@ -2243,11 +2259,9 @@ impl<'a> CBORValidator<'a> {
         "map unwrap recursion limit exceeded".into(),
       ));
     }
-    let scope = target
-      .enter(&mut self.state, marker)
-      .map_err(|reason| Error::from_validator(self, reason.to_string()))?;
+    let scope = MapUnwrap::enter(&mut self.state, marker);
     let result =
-      self.visit_map_group_with_occurrence(min, max, |v| v.visit_unwrapped_group(&target.group));
+      self.visit_map_group_with_occurrence(min, max, true, |v| v.visit_group(&target.group));
     scope.restore(&mut self.state);
     result
   }
@@ -2260,7 +2274,9 @@ impl<'a> CBORValidator<'a> {
     cbor::Error<T>: From<cbor::Error<std::io::Error>>,
   {
     if let (GroupEntry::ValueMemberKey { ge, .. }, Value::Map(_)) = (entry, &self.cbor) {
-      if let Some(target) = MapUnwrap::from_entry(self.state.cddl, ge) {
+      if let Some(target) = MapUnwrap::from_entry(&self.state, ge)
+        .map_err(|reason| Error::from_validator(self, reason.into()))?
+      {
         return self.visit_map_unwrap(&target, ge.occur.as_ref());
       }
       if let Some((key_type, alternatives, is_cut)) =
@@ -2793,6 +2809,15 @@ impl<'a> CBORValidator<'a> {
 
     self.state.is_ctrl_map_equality = false;
 
+    if map_keys.is_none() {
+      if let Some(index) = self.planned_map_choice(group.group_choices.len()) {
+        let choice = group.group_choices.get(index).ok_or_else(|| {
+          Error::from_validator(self, "invalid map group-choice replay index".into())
+        })?;
+        return self.visit_group_choice(choice);
+      }
+    }
+
     let initial_error_count = self.errors.len();
     let checkpoint = self.clone();
     let mut choice_errors = Vec::new();
@@ -2837,7 +2862,7 @@ impl<'a> CBORValidator<'a> {
     let mut failures = Vec::new();
     let mut seen = HashSet::new();
     let mut parent_visible = false;
-    for _ in 0..=MAX_MAP_UNWRAP_REPLAYS {
+    loop {
       self.map_unwrap_choices = Some(search.clone());
       self.visit_group_choice(choice)?;
       self.map_unwrap_choices = checkpoint.map_unwrap_choices.clone();
@@ -2853,16 +2878,26 @@ impl<'a> CBORValidator<'a> {
           .drain(..)
           .filter(|error| seen.insert(error.clone())),
       );
-      if !search.lock().expect("map unwrap choices lock").advance() {
+      let mut choices = search.lock().expect("map unwrap choices lock");
+      if !choices.advance() {
         self.errors = failures;
-        return Ok(parent_visible);
+        return Ok(parent_visible && !choices.saw_unwrap);
+      }
+      drop(choices);
+      if self
+        .map_unwrap_budget
+        .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |remaining| {
+          remaining.checked_sub(1)
+        })
+        .is_err()
+      {
+        return Err(Error::from_validator(
+          self,
+          "map unwrap choice replay limit exceeded".into(),
+        ));
       }
       *self = checkpoint.clone();
     }
-    Err(Error::from_validator(
-      self,
-      "map unwrap choice replay limit exceeded".into(),
-    ))
   }
 
   fn check_unclaimed_map_pairs(&mut self, keys: &[Value]) -> bool {
@@ -3082,11 +3117,22 @@ where
       return self.visit_enumeration_choice(gc);
     }
 
-    for (ge, _) in gc.group_entries.iter() {
-      self.visit_group_entry(ge)?;
-    }
-
-    Ok(())
+    let Some(search) = self.map_unwrap_choices.clone() else {
+      return walk_group_choice(self, gc);
+    };
+    let previous = search.lock().expect("map unwrap choices lock").suppressed;
+    let result = gc.group_entries.iter().try_for_each(|(entry, _)| {
+      let error_count = self.errors.len();
+      self.visit_group_entry(entry)?;
+      if self.errors.len() > error_count {
+        // Check later entries for hard errors without recording retry paths
+        // for assignments that already failed.
+        search.lock().expect("map unwrap choices lock").suppressed = true;
+      }
+      Ok(())
+    });
+    search.lock().expect("map unwrap choices lock").suppressed = previous;
+    result
   }
 
   fn visit_range(
@@ -3541,17 +3587,7 @@ where
                 let inner_value = decode_cbor(b);
                 match inner_value {
                   Ok(value) => {
-                    #[cfg(all(feature = "additional-controls", target_arch = "wasm32"))]
-                    let mut cv = CBORValidator::new(
-                      self.state.cddl,
-                      value,
-                      self.state.enabled_features.clone(),
-                    );
-                    #[cfg(all(feature = "additional-controls", not(target_arch = "wasm32")))]
-                    let mut cv =
-                      CBORValidator::new(self.state.cddl, value, self.state.enabled_features);
-                    #[cfg(not(feature = "additional-controls"))]
-                    let mut cv = CBORValidator::new(self.state.cddl, value);
+                    let mut cv = self.new_child_validator(value);
 
                     cv.state.generic_rules = self.state.generic_rules.clone();
                     cv.state.eval_generic_rule = self.state.eval_generic_rule;
@@ -3576,17 +3612,7 @@ where
                     match inner_value {
                       Ok(value) => {
                         let current_location = self.state.data_location.clone();
-                        #[cfg(all(feature = "additional-controls", target_arch = "wasm32"))]
-                        let mut cv = CBORValidator::new(
-                          self.state.cddl,
-                          value,
-                          self.state.enabled_features.clone(),
-                        );
-                        #[cfg(all(feature = "additional-controls", not(target_arch = "wasm32")))]
-                        let mut cv =
-                          CBORValidator::new(self.state.cddl, value, self.state.enabled_features);
-                        #[cfg(not(feature = "additional-controls"))]
-                        let mut cv = CBORValidator::new(self.state.cddl, value);
+                        let mut cv = self.new_child_validator(value);
 
                         cv.state.generic_rules = self.state.generic_rules.clone();
                         cv.state.eval_generic_rule = self.state.eval_generic_rule;
@@ -4289,14 +4315,7 @@ where
         match value {
           Ok(value) => {
             let current_location = self.state.data_location.clone();
-
-            #[cfg(all(feature = "additional-controls", target_arch = "wasm32"))]
-            let mut cv =
-              CBORValidator::new(self.state.cddl, value, self.state.enabled_features.clone());
-            #[cfg(all(feature = "additional-controls", not(target_arch = "wasm32")))]
-            let mut cv = CBORValidator::new(self.state.cddl, value, self.state.enabled_features);
-            #[cfg(not(feature = "additional-controls"))]
-            let mut cv = CBORValidator::new(self.state.cddl, value);
+            let mut cv = self.new_child_validator(value);
 
             cv.state.generic_rules = self.state.generic_rules.clone();
             cv.state.eval_generic_rule = self.state.eval_generic_rule;
@@ -4326,22 +4345,7 @@ where
         match value {
           Ok(Value::Array(_)) => {
             let current_location = self.state.data_location.clone();
-
-            #[cfg(all(feature = "additional-controls", target_arch = "wasm32"))]
-            let mut cv = CBORValidator::new(
-              self.state.cddl,
-              value.unwrap_or(Value::Null),
-              self.state.enabled_features.clone(),
-            );
-            #[cfg(all(feature = "additional-controls", not(target_arch = "wasm32")))]
-            let mut cv = CBORValidator::new(
-              self.state.cddl,
-              value.unwrap_or(Value::Null),
-              self.state.enabled_features,
-            );
-
-            #[cfg(not(feature = "additional-controls"))]
-            let mut cv = CBORValidator::new(self.state.cddl, value.unwrap_or(Value::Null));
+            let mut cv = self.new_child_validator(value.unwrap_or(Value::Null));
 
             cv.state.generic_rules = self.state.generic_rules.clone();
             cv.state.eval_generic_rule = self.state.eval_generic_rule;
@@ -4383,17 +4387,7 @@ where
                 continue;
               }
               #[cfg(feature = "additional-controls")]
-              #[cfg(all(feature = "additional-controls", target_arch = "wasm32"))]
-              let mut cv = CBORValidator::new(
-                self.state.cddl,
-                k.clone(),
-                self.state.enabled_features.clone(),
-              );
-              #[cfg(all(feature = "additional-controls", not(target_arch = "wasm32")))]
-              let mut cv =
-                CBORValidator::new(self.state.cddl, k.clone(), self.state.enabled_features);
-              #[cfg(not(feature = "additional-controls"))]
-              let mut cv = CBORValidator::new(self.state.cddl, k.clone());
+              let mut cv = self.new_child_validator(k.clone());
 
               cv.state.generic_rules = self.state.generic_rules.clone();
               cv.state.eval_generic_rule = self.state.eval_generic_rule;
@@ -4498,17 +4492,7 @@ where
             if !Self::is_unconsumed_map_entry(entry_index, &self.claimed_map_entries) {
               continue;
             }
-            #[cfg(all(feature = "additional-controls", target_arch = "wasm32"))]
-            let mut cv = CBORValidator::new(
-              self.state.cddl,
-              k.clone(),
-              self.state.enabled_features.clone(),
-            );
-            #[cfg(all(feature = "additional-controls", not(target_arch = "wasm32")))]
-            let mut cv =
-              CBORValidator::new(self.state.cddl, k.clone(), self.state.enabled_features);
-            #[cfg(not(feature = "additional-controls"))]
-            let mut cv = CBORValidator::new(self.state.cddl, k.clone());
+            let mut cv = self.new_child_validator(k.clone());
 
             cv.state.generic_rules = self.state.generic_rules.clone();
             cv.state.eval_generic_rule = self.state.eval_generic_rule;
@@ -4650,20 +4634,7 @@ where
             return Ok(());
           }
 
-          #[cfg(all(feature = "additional-controls", target_arch = "wasm32"))]
-          let mut cv = CBORValidator::new(
-            self.state.cddl,
-            value.as_ref().clone(),
-            self.state.enabled_features.clone(),
-          );
-          #[cfg(all(feature = "additional-controls", not(target_arch = "wasm32")))]
-          let mut cv = CBORValidator::new(
-            self.state.cddl,
-            value.as_ref().clone(),
-            self.state.enabled_features,
-          );
-          #[cfg(not(feature = "additional-controls"))]
-          let mut cv = CBORValidator::new(self.state.cddl, value.as_ref().clone());
+          let mut cv = self.new_child_validator(value.as_ref().clone());
 
           cv.state.generic_rules = self.state.generic_rules.clone();
           cv.state.eval_generic_rule = self.state.eval_generic_rule;
@@ -5389,12 +5360,7 @@ where
     }
 
     if let Some(v) = object_value {
-      #[cfg(all(feature = "additional-controls", target_arch = "wasm32"))]
-      let mut cv = CBORValidator::new(self.state.cddl, v, self.state.enabled_features.clone());
-      #[cfg(all(feature = "additional-controls", not(target_arch = "wasm32")))]
-      let mut cv = CBORValidator::new(self.state.cddl, v, self.state.enabled_features);
-      #[cfg(not(feature = "additional-controls"))]
-      let mut cv = CBORValidator::new(self.state.cddl, v);
+      let mut cv = self.new_child_validator(v);
 
       cv.state.generic_rules = self.state.generic_rules.clone();
       cv.state.eval_generic_rule = self.state.eval_generic_rule;
@@ -5494,22 +5460,9 @@ where
           });
         }
 
-        #[cfg(all(feature = "additional-controls", target_arch = "wasm32"))]
-        let mut cv = CBORValidator::new(
-          self.state.cddl,
-          self.cbor.clone(),
-          self.state.enabled_features.clone(),
-        );
-        #[cfg(all(feature = "additional-controls", not(target_arch = "wasm32")))]
-        let mut cv = CBORValidator::new(
-          self.state.cddl,
-          self.cbor.clone(),
-          self.state.enabled_features,
-        );
-        #[cfg(not(feature = "additional-controls"))]
-        let mut cv = CBORValidator::new(self.state.cddl, self.cbor.clone());
-
-        cv.state.generic_rules = self.state.generic_rules.clone();
+        let mut cv = self.new_with_recursion_state(self.cbor.clone());
+        cv.state.data_location = self.state.data_location.clone();
+        cv.map_unwrap_choices = self.map_unwrap_choices.clone();
         cv.state.eval_generic_rule = Some(entry.name.ident);
         if let Some(rule) = cv
           .state
@@ -5579,7 +5532,22 @@ where
     if min != 0 || !matches!(self.cbor, Value::Map(_)) {
       return walk_inline_group_entry(self, occur, g);
     }
-    self.visit_map_group_with_occurrence(min, max, |v| v.visit_group(g))
+    if let (Some(occurrence), [choice]) = (occur, g.group_choices.as_slice()) {
+      if let [(entry @ GroupEntry::ValueMemberKey { ge, .. }, _)] = choice.group_entries.as_slice()
+      {
+        if max != Some(1)
+          && ge.occur.is_none()
+          && matches!(&ge.member_key, Some(MemberKey::Type1 { is_cut: false, .. }))
+        {
+          let mut member = entry.clone();
+          if let GroupEntry::ValueMemberKey { ge, .. } = &mut member {
+            ge.occur = Some(occurrence.clone());
+          }
+          return self.visit_group_entry(&member);
+        }
+      }
+    }
+    self.visit_map_group_with_occurrence(min, max, false, |v| v.visit_group(g))
   }
 
   fn visit_memberkey(&mut self, mk: &MemberKey<'a>) -> visitor::Result<Error<T>> {
