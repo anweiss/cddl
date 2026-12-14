@@ -71,8 +71,8 @@ def main():
     original = LOCK.read_bytes()
     try:
         subprocess.run(command, cwd=ROOT, check=True)
-        LOCK.write_text(guard_setup(LOCK.read_text()))
-    except Exception:
+        LOCK.write_bytes(guard_setup(LOCK.read_text(encoding="utf-8")).encode("utf-8"))
+    except (Exception, KeyboardInterrupt):
         LOCK.write_bytes(original)
         raise
 
