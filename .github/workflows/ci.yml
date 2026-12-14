@@ -123,18 +123,11 @@ jobs:
 
       - name: Test hexadecimal floats without std
         if: matrix.os == 'ubuntu-latest'
-        # The no_std rlib needs a test harness to provide the allocator and panic handler.
+        # Unit tests let Cargo link the no_std parser without building a cdylib.
         run: |
           for features in _build-parser _build-parser,ast-span; do
-            target="target/no-std-hexfloat/$features"
-            cargo +${{ matrix.rust_toolchain }} rustc --locked -p cddl --lib \
-              --no-default-features --features "$features" \
-              --crate-type rlib --target-dir "$target"
-            rustc +${{ matrix.rust_toolchain }} --edition 2018 --test tests/hexfloat.rs \
-              --extern "cddl=$target/debug/libcddl.rlib" \
-              -L "dependency=$target/debug/deps" \
-              -o "$target/debug/hexfloat"
-            "$target/debug/hexfloat"
+            cargo +${{ matrix.rust_toolchain }} test --locked -p cddl --lib \
+              --no-default-features --features "$features" hexfloat_tests
           done
 
   wasm-test-suite:

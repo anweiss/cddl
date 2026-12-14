@@ -93,6 +93,13 @@ fn parse_hexfloat_lit(s: &str) -> Option<f64> {
   hexf_parse::parse_hexf64(&s.to_ascii_lowercase(), false).ok()
 }
 
+fn hexfloat_error() -> ErrorMsg {
+  ErrorMsg {
+    short: "Hexfloat must be finite and exactly representable as f64".to_string(),
+    extended: None,
+  }
+}
+
 #[cfg(not(feature = "std"))]
 fn parse_hexfloat_lit(s: &str) -> Option<f64> {
   use core::convert::TryFrom;
@@ -2782,10 +2789,7 @@ fn convert_number_to_type2<'a>(
       Rule::hexfloat => {
         let value = parse_hexfloat_lit(inner.as_str()).ok_or_else(|| Error::PARSER {
           position: pest_span_to_position(&inner.as_span(), input),
-          msg: ErrorMsg {
-            short: "Invalid hexfloat".to_string(),
-            extended: None,
-          },
+          msg: hexfloat_error(),
         })?;
         return Ok(ast::Type2::FloatValue { value, span });
       }
@@ -2838,10 +2842,7 @@ fn convert_number_to_type2<'a>(
       }
       Rule::hexfloat => {
         let value = parse_hexfloat_lit(inner.as_str()).ok_or_else(|| Error::PARSER {
-          msg: ErrorMsg {
-            short: "Invalid hexfloat".to_string(),
-            extended: None,
-          },
+          msg: hexfloat_error(),
         })?;
         return Ok(ast::Type2::FloatValue { value });
       }
@@ -4597,6 +4598,7 @@ person = {
     }
   }
 
+  #[cfg(feature = "std")]
   #[test]
   fn test_undefined_reference_error() {
     let input = "X = {\n  a: UnknownType,\n}\n";
@@ -4610,6 +4612,7 @@ person = {
     );
   }
 
+  #[cfg(feature = "std")]
   #[test]
   fn test_prelude_types_not_flagged() {
     let input = "X = { a: int, b: tstr, c: bool }\n";
@@ -4621,6 +4624,7 @@ person = {
     );
   }
 
+  #[cfg(feature = "std")]
   #[test]
   fn test_defined_rule_not_flagged() {
     let input = "MyType = int\nX = { a: MyType }\n";
@@ -4632,6 +4636,7 @@ person = {
     );
   }
 
+  #[cfg(feature = "std")]
   #[test]
   fn test_generic_params_not_flagged() {
     let input = "container<T> = { value: T }\n";
@@ -4643,6 +4648,7 @@ person = {
     );
   }
 
+  #[cfg(feature = "std")]
   #[test]
   fn test_socket_plug_not_flagged() {
     let input = "X = { a: $my-socket }\n";
@@ -4654,7 +4660,7 @@ person = {
     );
   }
 
-  #[cfg(not(target_arch = "wasm32"))]
+  #[cfg(all(feature = "std", not(target_arch = "wasm32")))]
   #[test]
   fn test_from_slice_undefined_reference() {
     let cddl_input = "X = {\n  a: UnknownType,\n}\n";

@@ -1,6 +1,6 @@
 #![cfg(not(target_arch = "wasm32"))]
 
-use cddl::{
+use crate::{
   ast::{Rule, Type2},
   cddl_from_str,
 };
@@ -42,6 +42,10 @@ fn hexfloat_literals_reject_inexact_binary_values() {
     "root = 0x1.fffffffffffff8p1023",
     "root = 0x1p99999999999999999999",
   ] {
-    assert!(cddl_from_str(input, false).is_err(), "{}", input);
+    let error = cddl_from_str(input, false).unwrap_err();
+    assert!(
+      error.contains("finite and exactly representable as f64"),
+      "{input}: {error}"
+    );
   }
 }

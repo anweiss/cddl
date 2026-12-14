@@ -34,6 +34,8 @@ mod tests {
   use super::*;
   #[cfg(not(target_arch = "wasm32"))]
   use crate::cddl_from_str;
+  #[cfg(not(feature = "std"))]
+  use alloc::vec;
 
   #[test]
   fn test_pest_parser_basic() {
