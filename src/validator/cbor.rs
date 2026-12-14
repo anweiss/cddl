@@ -4386,7 +4386,6 @@ where
               if !Self::is_unconsumed_map_entry(entry_index, &self.claimed_map_entries) {
                 continue;
               }
-              #[cfg(feature = "additional-controls")]
               let mut cv = self.new_child_validator(k.clone());
 
               cv.state.generic_rules = self.state.generic_rules.clone();
