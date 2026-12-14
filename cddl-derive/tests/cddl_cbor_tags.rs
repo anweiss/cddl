@@ -97,3 +97,18 @@ fn untagged_input_is_still_accepted() {
   let decoded: TdateRecord = ciborium::from_reader(buf.as_slice()).unwrap();
   assert_eq!(decoded.value, "2020-01-01T00:00:00Z");
 }
+
+#[test]
+fn undefined_is_lossy_through_serde_unit() {
+  use cddl_codegen_rust::cddl::validator::validate_cbor_from_slice;
+
+  let schema = "undefined-record = { value: undefined }";
+  let mut wire = [0xa1, 0x65, b'v', b'a', b'l', b'u', b'e', 0xf7];
+  validate_cbor_from_slice(schema, &wire, None).unwrap();
+  let decoded: UndefinedRecord = ciborium::from_reader(wire.as_slice()).unwrap();
+
+  let encoded = to_cbor(&decoded);
+  *wire.last_mut().unwrap() = 0xf6;
+  assert_eq!(encoded, wire);
+  assert!(validate_cbor_from_slice(schema, &encoded, None).is_err());
+}

@@ -15,3 +15,5 @@ tagged-record = {
   epoch: time,
   ? optional-link: uri,
 }
+
+undefined-record = { value: undefined }

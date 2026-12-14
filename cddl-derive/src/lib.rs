@@ -148,6 +148,12 @@
 //! annotations through these aliases and their chains, just as for
 //! user-defined aliases; the same downstream serde dependencies apply.
 //!
+//! Unlike `null` and `nil`, `undefined` is a lossy mapping: Serde has no
+//! undefined value and ciborium writes `()` as CBOR null (`0xf6`), not
+//! undefined (`0xf7`). To produce undefined, encode simple value 23 with a
+//! lower-level CBOR encoder (for example `ciborium-ll`) rather than using the
+//! generated type's `Serialize` implementation.
+//!
 //! # Enums of string literals
 //!
 //! A rule whose choices are all string literals (`kind = "a" / "b"`) is a

@@ -119,6 +119,14 @@ not enforce all CDDL constraints or validate that custom Rust type strings
 compile. Use the `cddl` validators for data validation and compile the generated
 code in its consumer.
 
+`undefined` is a lossy compatibility mapping to Rust `()`. Serde has no
+undefined value and ciborium's Serde serializer emits `null` (`0xf6`) for
+unit, not CBOR undefined (`0xf7`). Ciborium also reads both values as unit,
+so decoding and re-encoding CBOR undefined through a generated type cannot
+pass validation against `undefined`. JSON has no equivalent. If the schema
+requires undefined, use a lower-level CBOR encoder that writes simple value 23
+(for example `ciborium-ll`) and validate the resulting bytes directly.
+
 Equivalent generated choice variants are emitted once, in first-occurrence
 order, with documentation from every occurrence. Constraints such as `.regexp`
 and `.size` do not create distinct Rust representations; decoding cannot
