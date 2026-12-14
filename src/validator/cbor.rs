@@ -2116,6 +2116,38 @@ impl<'a> CBORValidator<'a> {
     Ok(true)
   }
 
+  fn visit_unwrapped_map_group<T: std::fmt::Debug + 'static>(
+    &mut self,
+    occur: Option<&Occurrence<'a>>,
+    group: &Group<'a>,
+  ) -> visitor::Result<Error<T>>
+  where
+    cbor::Error<T>: From<cbor::Error<std::io::Error>>,
+  {
+    let (min, max) = occurrence_bounds(occur.map(|o| o.occur));
+    let prior_occurrence = self.state.occurrence;
+    let mut matched = 0;
+    while max.is_none_or(|max| matched < max) {
+      let checkpoint = self.clone();
+      // Repetition applies to the group as a whole, not its individual keys.
+      self.state.occurrence = None;
+      let result = self.visit_group(group);
+      self.state.occurrence = prior_occurrence;
+      result?;
+      if self.errors.len() > checkpoint.errors.len() {
+        if matched >= min {
+          *self = checkpoint;
+        }
+        break;
+      }
+      if self.claimed_map_entries.len() == checkpoint.claimed_map_entries.len() {
+        break;
+      }
+      matched += 1;
+    }
+    Ok(())
+  }
+
   fn visit_closed_group_entry<T: std::fmt::Debug + 'static>(
     &mut self,
     entry: &GroupEntry<'a>,
@@ -2124,6 +2156,14 @@ impl<'a> CBORValidator<'a> {
     cbor::Error<T>: From<cbor::Error<std::io::Error>>,
   {
     if let (GroupEntry::ValueMemberKey { ge, .. }, Value::Map(_)) = (entry, &self.cbor) {
+      if let Some(target) = MapUnwrap::from_entry(self.state.cddl, ge) {
+        let scope = target
+          .enter(&mut self.state)
+          .map_err(|reason| Error::from_validator(self, reason.to_string()))?;
+        let result = self.visit_unwrapped_map_group(ge.occur.as_ref(), target.group);
+        scope.restore(&mut self.state);
+        return result;
+      }
       if let Some((key_type, alternatives, is_cut)) =
         choice_member_key_for_depth(&self.state, ge, map_key_depth(&self.cbor))
       {

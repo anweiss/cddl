@@ -1,0 +1,75 @@
+#![cfg(all(feature = "json", feature = "cbor", not(target_arch = "wasm32")))]
+
+fn check(schema: &str, data: &str, valid: bool) {
+  let value: serde_json::Value = serde_json::from_str(data).unwrap();
+  let mut cbor = Vec::new();
+  ciborium::into_writer(&value, &mut cbor).unwrap();
+  let json_result = cddl::validate_json_from_str(
+    schema,
+    data,
+    #[cfg(feature = "additional-controls")]
+    None,
+  );
+  let cbor_result = cddl::validate_cbor_from_slice(
+    schema,
+    &cbor,
+    #[cfg(feature = "additional-controls")]
+    None,
+  );
+  assert_eq!(json_result.is_ok(), valid, "{schema}: {json_result:?}");
+  assert_eq!(cbor_result.is_ok(), valid, "{schema}: {cbor_result:?}");
+}
+
+#[test]
+fn unwrap_contributes_members_to_the_outer_map() {
+  check(
+    "r = { ~m }\nm = { a: tstr, b: int }",
+    r#"{"a":"x","b":1}"#,
+    true,
+  );
+  for schema in [
+    "r = { b: int, ~m }\nm = { a: tstr }",
+    "r = { ~m, b: int }\nm = { a: tstr }",
+    "r = { b: int, ~m }\nm = another\nanother = { a: tstr }",
+    "r = { b: int, ~m<tstr> }\nm<T> = { a: T }",
+  ] {
+    check(schema, r#"{"a":"x","b":1}"#, true);
+    check(schema, r#"{"a":1,"b":1}"#, false);
+    check(schema, r#"{"a":"x"}"#, false);
+    check(schema, r#"{"a":"x","b":1,"extra":2}"#, false);
+  }
+}
+
+#[test]
+fn open_and_alternative_unwrapped_maps_reuse_group_matching() {
+  check(
+    "r = { ~m }\nm = { a: tstr, * tstr => any }",
+    r#"{"a":"x","extra":2}"#,
+    true,
+  );
+  let schema = "r = { b: int, ~m }\nm = { a: tstr, (u: tstr // d: int) }";
+  check(schema, r#"{"a":"x","b":1,"u":"s"}"#, true);
+  check(schema, r#"{"a":"x","b":1,"d":2}"#, true);
+  check(schema, r#"{"a":"x","b":1,"d":"s"}"#, false);
+  check(
+    "r = { b: int, ~m }\nm = { a: tstr, (u: tstr // d: int), * tstr => any }",
+    r#"{"a":"x","b":1,"d":2,"extra":false}"#,
+    true,
+  );
+}
+
+#[test]
+fn unwrap_occurrence_and_generic_bindings_are_local_to_the_group() {
+  let optional = "r = { b: int, ? ~m }\nm = { a: tstr, c: bool }";
+  check(optional, r#"{"b":1}"#, true);
+  check(optional, r#"{"a":"x","b":1,"c":true}"#, true);
+  check(optional, r#"{"a":"x","b":1}"#, false);
+
+  let generic = "r = { ~m<tstr>, nested: { ~m<int> }, tail: bool }\nm<T> = { a: T }";
+  check(generic, r#"{"a":"x","nested":{"a":1},"tail":true}"#, true);
+  check(
+    generic,
+    r#"{"a":"x","nested":{"a":"x"},"tail":true}"#,
+    false,
+  );
+}
