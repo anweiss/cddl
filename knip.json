@@ -7,7 +7,7 @@
       "project": ["scripts/**/*.mjs", "*.config.{mjs,mts}", "e2e/**/*.ts"]
     },
     "cddl-lsp": {
-      "entry": ["test-first-rule.js", "shared.webpack.config.js"],
+      "entry": ["shared.webpack.config.js"],
       "project": ["*.js"],
       "webpack": ["client/webpack.config.js", "server/webpack.config.js"]
     },
@@ -16,7 +16,6 @@
         "src/extension.ts",
         "src/test/{index,runTest}.ts",
         "src/test/**/*.test.ts",
-        "scripts/*.cjs",
         "webpack.config.js"
       ],
       "project": ["src/**/*.ts"]
