@@ -123,6 +123,25 @@ fn unwrap_resolves_generic_aliases_in_their_defining_scope() {
 }
 
 #[test]
+fn unwrap_uses_bound_inline_map_members_and_occurrence() {
+  let schema = "r = { tail: bool, ~outer<{ b: int }> }\nouter<T> = { ? ~T }\nT = { a: tstr }";
+  check(schema, r#"{"tail":true,"b":1}"#, true);
+  check(schema, r#"{"tail":true}"#, true);
+  let repeated = "r = { ~outer<{ tstr => int }> }\nouter<T> = { 2*2 ~T }";
+  check(repeated, r#"{"a":1,"b":2}"#, true);
+  check(repeated, r#"{"a":1}"#, false);
+}
+
+#[test]
+fn unwrap_keeps_finite_arms_of_recursive_generic_aliases() {
+  for alternatives in ["{ a: T } / m<[T]>", "m<[T]> / { a: T }"] {
+    let schema = format!("r = {{ ~m<int> }}\nm<T> = {alternatives}");
+    check(&schema, r#"{"a":1}"#, true);
+    check(&schema, r#"{"a":[1]}"#, true);
+  }
+}
+
+#[test]
 fn unwrap_retries_choices_and_repetitions_with_required_siblings() {
   check(
     "r = { ~m, b: tstr }\nm = { (b: tstr // a: tstr) }",
@@ -131,6 +150,11 @@ fn unwrap_retries_choices_and_repetitions_with_required_siblings() {
   );
   check(
     "r = { ~m, b: tstr }\nm = { g<tstr> }\ng<T> = (b: T // a: T)",
+    r#"{"a":"x","b":"y"}"#,
+    true,
+  );
+  check(
+    "r = { ~m, b: tstr }\nm = { g }\ng = (a: tstr)\ng //= (b: tstr)",
     r#"{"a":"x","b":"y"}"#,
     true,
   );
