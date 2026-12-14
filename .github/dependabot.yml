@@ -30,6 +30,10 @@ updates:
           - 'typescript'
           - 'webpack'
           - 'webpack-cli'
+      typescript-eslint:
+        patterns:
+          - '@typescript-eslint/eslint-plugin'
+          - '@typescript-eslint/parser'
       vitest:
         patterns:
           - 'vitest'
