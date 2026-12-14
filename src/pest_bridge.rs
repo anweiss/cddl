@@ -88,6 +88,75 @@ fn parse_int_lit(s: &str) -> Option<isize> {
   }
 }
 
+#[cfg(feature = "std")]
+fn parse_hexfloat_lit(s: &str) -> Option<f64> {
+  hexf_parse::parse_hexf64(&s.to_ascii_lowercase(), false).ok()
+}
+
+#[cfg(not(feature = "std"))]
+fn parse_hexfloat_lit(s: &str) -> Option<f64> {
+  use core::convert::TryFrom;
+
+  let (sign, hex) = match s.strip_prefix('-') {
+    Some(unsigned) => (1 << 63, unsigned),
+    None => (0, s),
+  };
+  // Pest has already validated the prefix, digits and exponent syntax.
+  let (digits, exponent) = hex.get(2..)?.split_once(['p', 'P'])?;
+  let (whole, fraction) = digits.split_once('.').unwrap_or((digits, ""));
+  let (significand, trailing) = hex_significand(whole.bytes().chain(fraction.bytes()))?;
+  if significand == 0 {
+    return Some(f64::from_bits(sign));
+  }
+  let fraction_bits = i64::try_from(fraction.len()).ok()?.checked_mul(4)?;
+  let scale = exponent
+    .parse::<i64>()
+    .ok()?
+    .checked_sub(fraction_bits)?
+    .checked_add(trailing)?;
+  Some(f64::from_bits(
+    sign | exact_hexfloat_bits(significand, scale)?,
+  ))
+}
+
+#[cfg(not(feature = "std"))]
+fn hex_significand(digits: impl Iterator<Item = u8>) -> Option<(u64, i64)> {
+  let mut significand = 0u64;
+  let mut trailing = 0i64;
+  for digit in digits.skip_while(|digit| *digit == b'0') {
+    if digit == b'0' {
+      trailing = trailing.checked_add(4)?;
+      continue;
+    }
+    let shift = trailing.checked_add(4)?;
+    if shift >= 64 || shift > i64::from(significand.leading_zeros()) {
+      return None;
+    }
+    significand = (significand << shift) | u64::from(char::from(digit).to_digit(16)?);
+    trailing = 0;
+  }
+  Some((significand, trailing))
+}
+
+#[cfg(not(feature = "std"))]
+fn exact_hexfloat_bits(significand: u64, scale: i64) -> Option<u64> {
+  let trailing = significand.trailing_zeros();
+  let significand = significand >> trailing;
+  let scale = scale.checked_add(i64::from(trailing))?;
+  let msb = 63 - significand.leading_zeros();
+  let exp = scale.checked_add(i64::from(msb))?;
+  if msb > 52 || exp > 1023 || scale < -1074 {
+    return None;
+  }
+  if exp < -1022 {
+    // Each subnormal fraction bit represents a multiple of 2^-1074.
+    Some(significand << (scale + 1074))
+  } else {
+    let fraction = (significand << (52 - msb)) & ((1 << 52) - 1);
+    Some(((exp + 1023) as u64) << 52 | fraction)
+  }
+}
+
 /// Convert a Pest error to the existing parser error format with enhanced messages
 #[allow(unused_variables)]
 pub fn convert_pest_error(error: pest::error::Error<Rule>, input: &str) -> Error {
@@ -2711,26 +2780,14 @@ fn convert_number_to_type2<'a>(
         return Ok(ast::Type2::FloatValue { value: val, span });
       }
       Rule::hexfloat => {
-        #[cfg(feature = "std")]
-        {
-          let val = hexf_parse::parse_hexf64(&inner.as_str().to_ascii_lowercase(), false).map_err(
-            |_| Error::PARSER {
-              position: pest_span_to_position(&inner.as_span(), input),
-              msg: ErrorMsg {
-                short: "Invalid hexfloat".to_string(),
-                extended: None,
-              },
-            },
-          )?;
-          return Ok(ast::Type2::FloatValue { value: val, span });
-        }
-        #[cfg(not(feature = "std"))]
-        {
-          return Err(Error::PARSER {
-            position: pest_span_to_position(&inner.as_span(), input),
-            msg: crate::error::MsgType::InvalidHexFloat.into(),
-          });
-        }
+        let value = parse_hexfloat_lit(inner.as_str()).ok_or_else(|| Error::PARSER {
+          position: pest_span_to_position(&inner.as_span(), input),
+          msg: ErrorMsg {
+            short: "Invalid hexfloat".to_string(),
+            extended: None,
+          },
+        })?;
+        return Ok(ast::Type2::FloatValue { value, span });
       }
       _ => {}
     }
@@ -2780,24 +2837,13 @@ fn convert_number_to_type2<'a>(
         return Ok(ast::Type2::FloatValue { value: val });
       }
       Rule::hexfloat => {
-        #[cfg(feature = "std")]
-        {
-          let val = hexf_parse::parse_hexf64(&inner.as_str().to_ascii_lowercase(), false).map_err(
-            |_| Error::PARSER {
-              msg: ErrorMsg {
-                short: "Invalid hexfloat".to_string(),
-                extended: None,
-              },
-            },
-          )?;
-          return Ok(ast::Type2::FloatValue { value: val });
-        }
-        #[cfg(not(feature = "std"))]
-        {
-          return Err(Error::PARSER {
-            msg: crate::error::MsgType::InvalidHexFloat.into(),
-          });
-        }
+        let value = parse_hexfloat_lit(inner.as_str()).ok_or_else(|| Error::PARSER {
+          msg: ErrorMsg {
+            short: "Invalid hexfloat".to_string(),
+            extended: None,
+          },
+        })?;
+        return Ok(ast::Type2::FloatValue { value });
       }
       _ => {}
     }

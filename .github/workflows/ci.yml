@@ -121,6 +121,19 @@ jobs:
       - name: Test CLI without additional-controls
         run: cargo +${{ matrix.rust_toolchain }} test --locked --no-default-features --features std,json,cbor,csv-validate --test cli
 
+      - name: Test hexadecimal floats without std
+        if: matrix.os == 'ubuntu-latest'
+        # The no_std rlib needs a test harness to provide the allocator and panic handler.
+        run: |
+          cargo +${{ matrix.rust_toolchain }} rustc --locked -p cddl --lib \
+            --no-default-features --features _build-parser,ast-span \
+            --crate-type rlib --target-dir target/no-std-hexfloat
+          rustc +${{ matrix.rust_toolchain }} --edition 2018 --test tests/hexfloat.rs \
+            --extern cddl=target/no-std-hexfloat/debug/libcddl.rlib \
+            -L dependency=target/no-std-hexfloat/debug/deps \
+            -o target/no-std-hexfloat/debug/hexfloat
+          target/no-std-hexfloat/debug/hexfloat
+
   wasm-test-suite:
     name: wasm test suite
     runs-on: ubuntu-latest

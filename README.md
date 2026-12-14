@@ -851,6 +851,6 @@ When the `std` feature is disabled, the crate declares `#![no_std]` and relies o
 
 Zero-copy parsing is implemented to the extent that is possible. Allocation is required for error handling, diagnostics, and AST construction.
 
-Note: hexadecimal float literals (`hexfloat`) are not supported in `no_std` mode since they depend on the `hexf-parse` crate which requires `std`.
+Hexadecimal float literals are supported in `no_std` mode without `hexf-parse`. Literals must be exactly representable as a finite `f64`.
 
 JSON, CBOR, and CSV validation are dependent on their respective heap allocated `Value` types, but since these types aren't supported in a `no_std` context, they subsequently aren't supported by this crate in `no_std`.
