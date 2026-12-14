@@ -2,6 +2,12 @@
 #[allow(unused_imports)]
 mod tests {
   use crate::{ast::*, parser::cddl_from_str, pest_bridge::cddl_from_pest_str, token};
+  #[cfg(not(feature = "std"))]
+  use alloc::{
+    string::{String, ToString},
+    vec,
+    vec::Vec,
+  };
 
   use pretty_assertions::assert_eq;
 
