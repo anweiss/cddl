@@ -93,6 +93,13 @@ fallback documentation based on line spans. For an AST assembled from multiple
 documents, supply `""` to retain AST-attached comments without incorrectly
 borrowing documentation from another document's line numbers.
 
+To work on Rust types instead of the CDDL AST, call `lower_rust_types_from_ast`,
+inspect or edit the returned `Vec<RustTypeDef>`, then pass it to
+`render_rust_types` with the same options. For example, inspect struct fields
+and their types to generate builders for `non_exhaustive` structs. If you edit
+the Rust definitions, you are responsible for keeping type references and
+wire-encoding metadata consistent.
+
 ## Build scripts and generated dependencies
 
 A build script can read a schema, call `generate_rust_code`, and write the

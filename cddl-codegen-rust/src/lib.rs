@@ -107,7 +107,7 @@ pub(crate) const DEFAULT_ANY_TYPE: &str = "serde_json::Value";
 
 /// A generated Rust type definition.
 #[derive(Debug, Clone, PartialEq)]
-pub(crate) enum RustTypeDef {
+pub enum RustTypeDef {
   Struct {
     name: String,
     fields: Vec<RustField>,
@@ -129,7 +129,7 @@ pub(crate) enum RustTypeDef {
 
 /// A field within a generated Rust struct.
 #[derive(Debug, Clone, PartialEq)]
-pub(crate) struct RustField {
+pub struct RustField {
   pub name: String,
   pub original_name: String,
   /// Original containing rule, retained when fields move into group helpers.
@@ -154,8 +154,9 @@ pub(crate) struct RustField {
   pub group_keys: Vec<String>,
 }
 
+/// Wire encoding to apply separately from a generated Rust type's representation.
 #[derive(Debug, Clone, PartialEq)]
-pub(crate) enum Encoding {
+pub enum Encoding {
   Bytes,
   Tag(TaggedPrelude),
   ExplicitTag(u64, Option<Box<Encoding>>),
@@ -351,7 +352,7 @@ fn apply_field_encodings(
 /// RFC 8610 Appendix D defines these as `#6.N(...)`. The generated Rust type is
 /// the *inner* type, with a serde helper that applies the tag on the wire.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) struct TaggedPrelude {
+pub struct TaggedPrelude {
   /// The CDDL identifier, e.g. `tdate`.
   pub ident: &'static str,
   /// The CBOR tag number, e.g. 0 for `tdate`.
@@ -413,7 +414,7 @@ pub(crate) fn tagged_prelude(ident: &str) -> Option<TaggedPrelude> {
 
 /// A variant within a generated Rust enum.
 #[derive(Debug, Clone, PartialEq)]
-pub(crate) struct RustEnumVariant {
+pub struct RustEnumVariant {
   pub name: String,
   pub inner_type: Option<String>,
   pub doc: Vec<String>,
@@ -751,12 +752,40 @@ pub fn generate_rust_code_from_ast(
   source: &str,
   opts: &CodegenOptions,
 ) -> Result<String, CodegenError> {
+  let defs = lower_rust_types_from_ast(cddl, source, opts)?;
+  render_rust_types(&defs, opts)
+}
+
+/// Lower a parsed CDDL document into editable Rust type definitions.
+///
+/// The returned definitions include expanded group helpers, inferred field
+/// encodings, recursive boxing, and aliases and substitutions requested in
+/// `opts`. See [`generate_rust_code_from_ast`] for the `source` contract.
+pub fn lower_rust_types_from_ast(
+  cddl: &CDDL<'_>,
+  source: &str,
+  opts: &CodegenOptions,
+) -> Result<Vec<RustTypeDef>, CodegenError> {
   let comments = CommentMap::new(source);
   let mut type_defs = collect_type_defs(cddl, &comments, opts)?;
   apply_options(&mut type_defs, opts);
   append_fundamental_aliases(cddl, &mut type_defs, opts, true)?;
   apply_alias_encodings(cddl, &mut type_defs, opts, None)?;
-  render_type_defs(&type_defs, opts)
+  Ok(type_defs)
+}
+
+/// Render editable Rust type definitions, normally using the same options as
+/// [`lower_rust_types_from_ast`].
+///
+/// Lowering options are already reflected in `defs`; rendering does not
+/// reapply substitutions or infer encodings from CDDL. If you change a type
+/// or wire key, update its associated encoding and group routing metadata as
+/// necessary. The caller must keep references and generated names consistent.
+pub fn render_rust_types(
+  defs: &[RustTypeDef],
+  opts: &CodegenOptions,
+) -> Result<String, CodegenError> {
+  render_type_defs(defs, opts)
 }
 
 /// Generate Rust source code for a single named rule in a parsed CDDL AST.

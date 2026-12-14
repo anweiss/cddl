@@ -1,7 +1,8 @@
 use cddl_codegen_rust::cddl::parser::cddl_from_str;
 use cddl_codegen_rust::{
   generate_rust_code, generate_rust_code_for_rule, generate_rust_code_for_rule_from_ast,
-  generate_rust_code_from_ast, generate_rust_code_with_options, CodegenError, CodegenOptions,
+  generate_rust_code_from_ast, generate_rust_code_with_options, lower_rust_types_from_ast,
+  render_rust_types, CodegenError, CodegenOptions, RustTypeDef,
 };
 
 #[test]
@@ -42,6 +43,28 @@ fn generates_from_a_caller_managed_ast() {
   let generated = generate_rust_code_from_ast(&cddl, source, &CodegenOptions::default()).unwrap();
 
   assert!(generated.contains("pub struct Person"));
+}
+
+#[test]
+fn callers_can_inspect_and_edit_lowered_types_before_rendering() {
+  let source = "person = { name: tstr, birthday: tdate }";
+  let ast = cddl_from_str(source, false).unwrap();
+  let mut options = CodegenOptions::default();
+  options.non_exhaustive = true;
+  let mut defs = lower_rust_types_from_ast(&ast, source, &options).unwrap();
+  assert_eq!(
+    render_rust_types(&defs, &options).unwrap(),
+    generate_rust_code_from_ast(&ast, source, &options).unwrap()
+  );
+  let [RustTypeDef::Struct { fields, .. }] = defs.as_mut_slice() else {
+    panic!("expected a struct");
+  };
+  assert_eq!(fields[1].tag.unwrap().tag, 0);
+  fields[0].name = "display_name".into();
+
+  let generated = render_rust_types(&defs, &options).unwrap();
+  assert!(generated.contains("#[non_exhaustive]"));
+  assert!(generated.contains("#[serde(rename = \"name\")]\n    pub display_name: String,"));
 }
 
 #[test]
