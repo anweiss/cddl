@@ -380,7 +380,7 @@ const TAGGED_PRELUDE_TYPES: &[TaggedPrelude] = &[
   TaggedPrelude {
     ident: "time",
     tag: 1,
-    inner: "i64",
+    inner: EPOCH_TYPE,
   },
   TaggedPrelude {
     ident: "uri",
@@ -805,7 +805,7 @@ pub fn generate_rust_code_for_rule_from_ast(
   let comments = CommentMap::new(source);
   let mut type_defs = collect_type_defs(cddl, &comments, opts)?;
   apply_options(&mut type_defs, opts);
-  let fundamental_aliases = append_fundamental_aliases(cddl, &mut type_defs, opts, false)?;
+  let mut fundamental_aliases = append_fundamental_aliases(cddl, &mut type_defs, opts, false)?;
   let rust_rule_name = to_pascal_case(rule_name);
   apply_alias_encodings(cddl, &mut type_defs, opts, Some(&rust_rule_name))?;
   let mut key_aliases = known_type_aliases(&type_defs);
@@ -813,6 +813,15 @@ pub fn generate_rust_code_for_rule_from_ast(
   let mut matching = find_type_def(type_defs, &rust_rule_name, rule_name)?;
   let mut output = String::new();
   let emit_name = output_name.unwrap_or(&rust_rule_name);
+  let tag_mod = single_tag_module(emit_name, opts);
+  let epoch_type = format!("{tag_mod}::Epoch");
+  let replacements = BTreeMap::from([(EPOCH_TYPE.into(), epoch_type.clone())]);
+  for def in std::iter::once(&mut matching)
+    .chain(group_helpers.iter_mut())
+    .chain(fundamental_aliases.iter_mut())
+  {
+    rewrite_def_types(def, &replacements);
+  }
   render_fundamental_aliases(
     &mut output,
     &mut matching,
@@ -836,6 +845,7 @@ pub fn generate_rust_code_for_rule_from_ast(
     opts,
     &group_helpers,
     &key_aliases,
+    &tag_mod,
   )?;
   Ok(output)
 }
@@ -934,9 +944,23 @@ fn render_single_type(
   opts: &CodegenOptions,
   group_helpers: &[RustTypeDef],
   key_aliases: &BTreeMap<String, String>,
+  tag_mod: &str,
 ) -> Result<(), CodegenError> {
   let exact_name = emit_name.strip_prefix("r#").unwrap_or(emit_name);
   let group_mod = format!("__cddl_groups_{}", exact_name);
+  let mut scoped_defs = group_helpers.to_vec();
+  scoped_defs.push(matching.clone());
+  let tags = collect_tags(&scoped_defs);
+  let used = referenced_fundamental_aliases(&scoped_defs);
+  render_tag_helpers(
+    output,
+    tag_mod,
+    &tags,
+    needs_tag_adapters(&scoped_defs),
+    needs_explicit_tags(&scoped_defs),
+    used.contains(&format!("{tag_mod}::Epoch"))
+      || (opts.fundamental_aliases && used.contains(&format!("__cddl_prelude_{exact_name}::Time"))),
+  )?;
   match matching {
     RustTypeDef::Struct {
       fields,
@@ -944,30 +968,12 @@ fn render_single_type(
       deny_unknown_fields,
       ..
     } => {
-      // Scope the helper module to this type, so several single-type macro
-      // invocations can coexist in one file without colliding.
-      let suffix = if opts.fundamental_aliases {
-        exact_name.to_string()
-      } else {
-        to_snake_case(emit_name)
-      };
-      let tag_mod = format!("{}_{}", TAG_HELPER_MOD, suffix);
-      let mut scoped_defs = group_helpers.to_vec();
-      scoped_defs.push(matching.clone());
-      let tags = collect_tags(&scoped_defs);
-      render_tag_helpers(
-        output,
-        &tag_mod,
-        &tags,
-        needs_tag_adapters(&scoped_defs),
-        needs_explicit_tags(&scoped_defs),
-      )?;
       render_struct(
         output,
         emit_name,
         fields,
         doc,
-        &tag_mod,
+        tag_mod,
         opts,
         *deny_unknown_fields,
       )?;
@@ -1040,6 +1046,18 @@ fn render_single_type(
     }
   }
   Ok(())
+}
+
+fn single_tag_module(emit_name: &str, opts: &CodegenOptions) -> String {
+  let suffix = if opts.fundamental_aliases {
+    emit_name
+      .strip_prefix("r#")
+      .unwrap_or(emit_name)
+      .to_string()
+  } else {
+    to_snake_case(emit_name)
+  };
+  format!("{TAG_HELPER_MOD}_{suffix}")
 }
 
 fn rewrite_def_types(def: &mut RustTypeDef, replacements: &BTreeMap<String, String>) {
@@ -2424,7 +2442,7 @@ const FUNDAMENTAL_TYPES: &[(&str, &str)] = &[
   ("any", DEFAULT_ANY_TYPE),
   ("undefined", "()"),
   ("tdate", "String"),
-  ("time", "i64"),
+  ("time", EPOCH_TYPE),
   ("uri", "String"),
   ("b64url", "String"),
   ("b64legacy", "String"),
@@ -2567,6 +2585,7 @@ fn is_prelude_type(ident: &str) -> bool {
 
 /// Name of the module holding the CBOR tag serde helpers for a whole file.
 const TAG_HELPER_MOD: &str = "__cddl_tag_helpers";
+const EPOCH_TYPE: &str = "__cddl_tag_helpers::Epoch";
 
 /// Emit serde helper modules for each CBOR tag used by the generated types.
 ///
@@ -2586,8 +2605,9 @@ fn render_tag_helpers(
   tags: &[TaggedPrelude],
   adapters: bool,
   explicit_tags: bool,
+  epoch: bool,
 ) -> Result<(), CodegenError> {
-  if tags.is_empty() && !explicit_tags {
+  if tags.is_empty() && !explicit_tags && !epoch {
     return Ok(());
   }
 
@@ -2595,6 +2615,26 @@ fn render_tag_helpers(
   writeln!(output, "#[allow(non_snake_case, unused_imports)]")?;
   writeln!(output, "pub mod {} {{", mod_name)?;
 
+  if epoch || tags.iter().any(|tag| tag.ident == "time") {
+    output.push_str(
+      r#"
+    /// Seconds since the Unix epoch, retaining the integer or float wire type.
+    #[derive(Clone, Copy, Debug, PartialEq, serde::Serialize, serde::Deserialize)]
+    #[serde(untagged)]
+    pub enum Epoch {
+        Int(i64),
+        Uint(u64),
+        Float(f64),
+    }
+    impl From<i64> for Epoch {
+        fn from(value: i64) -> Self { Self::Int(value) }
+    }
+    impl From<f64> for Epoch {
+        fn from(value: f64) -> Self { Self::Float(value) }
+    }
+"#,
+    );
+  }
   if explicit_tags {
     render_explicit_tag_wrapper(output);
   }
@@ -2648,6 +2688,14 @@ fn render_tag_module(
     ident, tag
   )?;
   writeln!(output, "    pub mod {} {{", module)?;
+  if inner == EPOCH_TYPE {
+    render_epoch_tag_module(output, false);
+    if adapters {
+      render_epoch_tag_adapter(output);
+    }
+    writeln!(output, "    }}")?;
+    return Ok(());
+  }
   writeln!(
     output,
     "        use serde::{{Deserialize, Deserializer, Serialize, Serializer}};"
@@ -2661,6 +2709,52 @@ fn render_tag_module(
   writeln!(output, "    }}")?;
   writeln!(output)?;
   Ok(())
+}
+
+fn render_epoch_tag_module(output: &mut String, optional: bool) {
+  // An alias emitted by a separate single-rule invocation can refer to its
+  // own Epoch type; use the field's actual type instead of a scoped Epoch.
+  output.push_str(if optional {
+    r#"
+        use serde::{Deserialize, Deserializer, Serializer};
+        pub fn serialize<T: serde::Serialize, S: Serializer>(v: &Option<T>, s: S) -> Result<S::Ok, S::Error> {
+            match v {
+                Some(v) if !s.is_human_readable() => s.serialize_some(&ciborium::tag::Required::<_, 1>(v)),
+                _ => serde::Serialize::serialize(v, s),
+            }
+        }
+        pub fn deserialize<'de, T: Deserialize<'de>, D: Deserializer<'de>>(d: D) -> Result<Option<T>, D::Error> {
+            if d.is_human_readable() { Option::deserialize(d) }
+            else { Ok(Option::<ciborium::tag::Accepted<T, 1>>::deserialize(d)?.map(|v| v.0)) }
+        }
+"#
+  } else {
+    r#"
+        use serde::{Deserialize, Deserializer, Serialize, Serializer};
+        pub fn serialize<T: Serialize, S: Serializer>(v: &T, s: S) -> Result<S::Ok, S::Error> {
+            if s.is_human_readable() { v.serialize(s) }
+            else { ciborium::tag::Required::<_, 1>(v).serialize(s) }
+        }
+        pub fn deserialize<'de, T: Deserialize<'de>, D: Deserializer<'de>>(d: D) -> Result<T, D::Error> {
+            if d.is_human_readable() { T::deserialize(d) }
+            else { Ok(ciborium::tag::Accepted::<T, 1>::deserialize(d)?.0) }
+        }
+"#
+  });
+}
+
+fn render_epoch_tag_adapter(output: &mut String) {
+  output.push_str(
+    r#"
+        pub struct Adapter;
+        impl<T: Serialize> serde_with::SerializeAs<T> for Adapter {
+            fn serialize_as<S: Serializer>(v: &T, s: S) -> Result<S::Ok, S::Error> { serialize(v, s) }
+        }
+        impl<'de, T: Deserialize<'de>> serde_with::DeserializeAs<'de, T> for Adapter {
+            fn deserialize_as<D: Deserializer<'de>>(d: D) -> Result<T, D::Error> { deserialize(d) }
+        }
+"#,
+  );
 }
 
 fn render_tag_serialize_fn(output: &mut String, inner: &str, tag: u64) -> Result<(), CodegenError> {
@@ -2737,6 +2831,11 @@ fn render_optional_tag_module(
     ident
   )?;
   writeln!(output, "    pub mod {}_opt {{", module)?;
+  if inner == EPOCH_TYPE {
+    render_epoch_tag_module(output, true);
+    writeln!(output, "    }}")?;
+    return Ok(());
+  }
   writeln!(
     output,
     "        use serde::{{Deserialize, Deserializer, Serializer}};"
@@ -2864,6 +2963,7 @@ fn render_type_defs(defs: &[RustTypeDef], opts: &CodegenOptions) -> Result<Strin
     &tags,
     needs_tag_adapters(defs),
     needs_explicit_tags(defs),
+    referenced_fundamental_aliases(defs).contains(EPOCH_TYPE),
   )?;
 
   for (idx, def) in defs.iter().enumerate() {

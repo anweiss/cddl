@@ -103,7 +103,8 @@
 //! |---|---|
 //! | `bool`, `true`, `false` | `bool` |
 //! | `uint`, `unsigned` | `u64` |
-//! | `int`, `integer`, `nint`, `time` | `i64` |
+//! | `int`, `integer`, `nint` | `i64` |
+//! | `time` | generated `Epoch` enum preserving integer and floating-point values; `i64` and `f64` convert via `.into()` |
 //! | `float16`, `float32`, `float64`, `float16-32`, `float32-64`, `float`, `number` | `f64` |
 //! | `tstr`, `text`, `tdate`, `uri`, `b64url`, `b64legacy`, `regexp` | `String` |
 //! | `bstr`, `bytes`, `biguint`, `bignint`, `bigint` | `Vec<u8>` |

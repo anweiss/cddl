@@ -127,6 +127,11 @@ pass validation against `undefined`. JSON has no equivalent. If the schema
 requires undefined, use a lower-level CBOR encoder that writes simple value 23
 (for example `ciborium-ll`) and validate the resulting bytes directly.
 
+`time` uses a generated epoch-seconds enum (`Int(i64)`, `Uint(u64)`, or
+`Float(f64)`) so fractional timestamps and integer wire values both survive a
+round trip. Use `.into()` on an existing `i64` or `f64` to initialize a field.
+Generated fields write CBOR tag 1; JSON keeps the numeric value.
+
 Equivalent generated choice variants are emitted once, in first-occurrence
 order, with documentation from every occurrence. Constraints such as `.regexp`
 and `.size` do not create distinct Rust representations; decoding cannot
