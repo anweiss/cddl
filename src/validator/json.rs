@@ -1054,7 +1054,9 @@ impl<'a> JSONValidator<'a> {
 
   fn visit_closed_group_entry(&mut self, entry: &GroupEntry<'a>) -> visitor::Result<Error> {
     if let (GroupEntry::ValueMemberKey { ge, .. }, Value::Object(_)) = (entry, self.json.as_ref()) {
-      if let Some(target) = MapUnwrap::from_entry(self.state.cddl, ge) {
+      if let Some(target) = MapUnwrap::from_entry(&self.state, ge)
+        .map_err(|reason| Error::from_validator(self, reason.into()))?
+      {
         return self.visit_map_unwrap(&target, ge.occur.as_ref());
       }
       if let Some((key_type, alternatives, is_cut)) = choice_member_key(&self.state, ge) {
@@ -1792,25 +1794,44 @@ impl<'a> JSONValidator<'a> {
 
   fn visit_map_unwrap(
     &mut self,
-    target: &MapUnwrap<'a, '_>,
+    target: &MapUnwrap<'a>,
     occurrence: Option<&Occurrence<'a>>,
   ) -> Result {
     let (min, max) = occurrence_bounds(occurrence.map(|o| o.occur));
-    if max == Some(0) && min == 0 {
+    let claimed = self.claimed_map_key_count();
+    if min == 0
+      && (max == Some(0)
+        || self
+          .json
+          .as_object()
+          .is_some_and(|map| map.len() == claimed))
+    {
       return Ok(());
     }
-    let marker = target.recursion_marker(&self.state, self.claimed_map_key_count());
+    let marker = target.recursion_marker(&self.state, claimed);
     if self.state.visited_rules.contains(&marker) {
       if min != 0 {
         self.add_error("recursive map unwrap without consuming a map entry".into());
       }
       return Ok(());
     }
+    if self
+      .state
+      .visited_rules
+      .iter()
+      .filter(|rule| rule.starts_with(MAP_UNWRAP_MARKER))
+      .take(MAX_MAP_UNWRAP_DEPTH)
+      .count()
+      == MAX_MAP_UNWRAP_DEPTH
+    {
+      return Err(Error::from_validator(
+        self,
+        "map unwrap recursion limit exceeded".into(),
+      ));
+    }
     let _depth = self.enter_map_rule()?;
-    let scope = target
-      .enter(&mut self.state, marker)
-      .map_err(|reason| Error::from_validator(self, reason.to_string()))?;
-    let result = self.visit_map_group_repetitions(min, max, |v| v.visit_group(&target.group));
+    let scope = MapUnwrap::enter(&mut self.state, marker);
+    let result = self.visit_map_group_repetitions(min, max, true, |v| v.visit_group(&target.group));
     scope.restore(&mut self.state);
     result
   }
@@ -1819,13 +1840,14 @@ impl<'a> JSONValidator<'a> {
   where
     F: FnMut(&mut Self) -> Result,
   {
-    self.visit_map_group_repetitions(0, max, visit)
+    self.visit_map_group_repetitions(0, max, false, visit)
   }
 
   fn visit_map_group_repetitions<F>(
     &mut self,
     min: usize,
     max: Option<usize>,
+    replay: bool,
     mut visit: F,
   ) -> Result
   where
@@ -1855,12 +1877,27 @@ impl<'a> JSONValidator<'a> {
         self.state.occurrence = prior_occurrence;
         return Ok(());
       }
-      count += 1;
       if self.claimed_map_key_count() <= consumed {
         // A successful empty group can meet the remaining minimum.
         self.state.occurrence = prior_occurrence;
         return Ok(());
       }
+      if replay && count >= min {
+        match self.planned_group_choice(2) {
+          Ok(Some(1)) => {
+            self.rollback_optional_map_checkpoint(checkpoint);
+            self.state.occurrence = prior_occurrence;
+            return Ok(());
+          }
+          Err(error) => {
+            self.restore_map_checkpoint(group_checkpoint);
+            self.state.occurrence = prior_occurrence;
+            return Err(error);
+          }
+          _ => (),
+        }
+      }
+      count += 1;
     }
     if count < min {
       self.add_error(format!("expected at least {min} map group occurrences"));
