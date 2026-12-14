@@ -110,7 +110,7 @@ result to `OUT_DIR` for `include!`. It is responsible for file I/O and emitting
 The crate compiling the **generated Rust** needs `serde` with its `derive`
 feature in `[dependencies]`. Depending on the schema, it also needs
 `serde_with` with `macros` for byte strings and container encoding adapters,
-`ciborium` for tagged prelude types and explicit CBOR tags, and `serde_json` for the default `any`
+`ciborium` for CBOR tags and numeric-keyed group choices, and `serde_json` for the default `any`
 representation. These must not be only build dependencies. Custom type paths
 must resolve in the generated code's module.
 
@@ -182,10 +182,12 @@ Map-choice helper enums do not receive the string catch-all from `other_variant`
 Substituting an included group retains a flattened replacement instead of expanding
 the original fields; optional inclusions retain their `Option` wrapper.
 Recursive group inclusions return an error instead of expanding indefinitely.
-Combining flattened choices, optional multi-field helpers or substituted groups with
-typed map entries or integer literal keys currently returns a configuration error
-rather than emitting incompatible deserializers. Substituted groups within choice
-alternatives are also unsupported.
+Flattened choices and optional multi-field helpers may include integer literal
+keys, which stay distinct from same-spelling text keys. Use CBOR for those
+keys: JSON cannot encode a numeric object key. Combining flattened groups with
+typed map entries, or substituted groups with integer literal keys, still
+returns a configuration error. Substituted groups within choice alternatives
+are also unsupported.
 
 Explicit literal CBOR tags, such as `#6.37(bstr)`, are preserved on struct fields,
 including through aliases and containers. The Rust field retains its inner type;

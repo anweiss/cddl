@@ -323,30 +323,26 @@ fn group_substitutions_skip_expansion_and_preserve_optional_references() {
 
 #[test]
 fn group_choices_do_not_silently_bypass_typed_key_dispatch() {
-  for field in ["? 1 => int", "* tstr => int"] {
-    for source in [
-      format!("item = {{ {field}, (a: tstr // b: tstr) }}"),
-      format!("item = {{ ({field} // b: tstr) }}"),
-    ] {
-      let error = generate_rust_code(&source).unwrap_err();
-      assert!(
-        error.to_string().contains("group choices combined"),
-        "{error}"
-      );
-    }
+  for source in [
+    "item = { * tstr => int, (a: tstr // b: tstr) }",
+    "item = { (* tstr => int // b: tstr) }",
+  ] {
+    let error = generate_rust_code(source).unwrap_err();
+    assert!(
+      error.to_string().contains("group choices combined"),
+      "{error}"
+    );
   }
 }
 
 #[test]
 fn optional_multi_field_groups_do_not_bypass_typed_key_dispatch() {
-  for field in ["1 => int", "* tstr => int"] {
-    let source = format!("item = {{ ? (a: int, {field}) }}");
-    let error = generate_rust_code(&source).unwrap_err();
-    assert!(error.to_string().contains("optional multi-field groups"));
-    let error =
-      generate_rust_code_for_rule(&source, "item", None, &CodegenOptions::default()).unwrap_err();
-    assert!(error.to_string().contains("optional multi-field groups"));
-  }
+  let source = "item = { ? (a: int, * tstr => int) }";
+  let error = generate_rust_code(source).unwrap_err();
+  assert!(error.to_string().contains("optional multi-field groups"));
+  let error =
+    generate_rust_code_for_rule(source, "item", None, &CodegenOptions::default()).unwrap_err();
+  assert!(error.to_string().contains("optional multi-field groups"));
 }
 
 #[test]

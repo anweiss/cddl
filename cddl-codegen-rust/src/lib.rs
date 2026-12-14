@@ -124,6 +124,7 @@ pub enum RustTypeDef {
     variants: Vec<RustEnumVariant>,
     doc: Vec<String>,
     group_choice: bool,
+    preserve_wire: bool,
   },
 }
 
@@ -151,7 +152,14 @@ pub struct RustField {
   /// A substituted group retains an opaque flattened object.
   pub flatten_object: bool,
   /// Named keys claimed by this choice, including nested choices.
-  pub group_keys: Vec<String>,
+  pub group_keys: Vec<GroupKey>,
+}
+
+/// Wire key claimed by a flattened group.
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
+pub enum GroupKey {
+  Text(String),
+  Integer(i128),
 }
 
 /// Wire encoding to apply separately from a generated Rust type's representation.
@@ -1007,6 +1015,7 @@ fn render_single_type(
             variants,
             doc,
             group_choice,
+            preserve_wire,
           } => {
             render_enum(
               output,
@@ -1015,7 +1024,7 @@ fn render_single_type(
               doc,
               opts,
               key_aliases,
-              *group_choice,
+              (*group_choice, *preserve_wire),
             )?;
           }
           RustTypeDef::TypeAlias { .. } => {}
@@ -1032,6 +1041,7 @@ fn render_single_type(
       variants,
       doc,
       group_choice,
+      preserve_wire,
       ..
     } => {
       render_enum(
@@ -1041,7 +1051,7 @@ fn render_single_type(
         doc,
         opts,
         key_aliases,
-        *group_choice,
+        (*group_choice, *preserve_wire),
       )?;
     }
   }
@@ -1275,6 +1285,7 @@ fn merge_type_rules_to_enum(
     variants,
     doc,
     group_choice: false,
+    preserve_wire: false,
   })
 }
 
@@ -1472,6 +1483,7 @@ fn type_rule_to_rust_def<'b>(
           variants,
           doc,
           group_choice: false,
+          preserve_wire: false,
         }))
       }
       _ => Ok(None),
@@ -1498,6 +1510,7 @@ fn type_choices_to_enum(
     variants,
     doc,
     group_choice: false,
+    preserve_wire: false,
   })
 }
 
@@ -1794,10 +1807,10 @@ impl<'a, 'b> GroupLowerer<'a, 'b> {
     if fields.len() > 1 && fields.iter().any(|field| !field.is_optional) {
       if fields
         .iter()
-        .any(|field| field.flatten || field.flatten_object || field.integer_key.is_some())
+        .any(|field| field.flatten || field.flatten_object)
       {
         return Err(CodegenError::ConfigurationError(
-          "optional multi-field groups combined with typed map entries, substituted groups or integer literal keys are not supported"
+          "optional multi-field groups combined with typed map entries or substituted groups are not supported"
             .into(),
         ));
       }
@@ -1845,10 +1858,10 @@ impl<'a, 'b> GroupLowerer<'a, 'b> {
       deduplicate_field_names(&mut fields);
       if fields
         .iter()
-        .any(|field| field.flatten || field.flatten_object || field.integer_key.is_some())
+        .any(|field| field.flatten || field.flatten_object)
       {
         return Err(CodegenError::ConfigurationError(
-          "group choices combined with typed map entries, substituted groups or integer literal keys are not supported"
+          "group choices combined with typed map entries or substituted groups are not supported"
             .into(),
         ));
       }
@@ -1873,25 +1886,39 @@ impl<'a, 'b> GroupLowerer<'a, 'b> {
       variants,
       doc: Vec::new(),
       group_choice: true,
+      preserve_wire: group_keys
+        .iter()
+        .any(|key| matches!(key, GroupKey::Integer(_))),
     });
     Ok(vec![routed_group_field(name, group_keys, false)])
   }
 }
 
-fn group_field_keys(fields: &[RustField]) -> BTreeSet<String> {
+fn field_wire_key(field: &RustField) -> GroupKey {
+  match field.integer_key {
+    Some(key) => GroupKey::Integer(key),
+    None => GroupKey::Text(field.original_name.clone()),
+  }
+}
+
+fn group_field_keys(fields: &[RustField]) -> BTreeSet<GroupKey> {
   fields
     .iter()
     .flat_map(|field| {
       if field.flatten_group {
         field.group_keys.clone()
       } else {
-        vec![field.original_name.clone()]
+        vec![field_wire_key(field)]
       }
     })
     .collect()
 }
 
-fn routed_group_field(name: String, group_keys: BTreeSet<String>, is_optional: bool) -> RustField {
+fn routed_group_field(
+  name: String,
+  group_keys: BTreeSet<GroupKey>,
+  is_optional: bool,
+) -> RustField {
   let field_name = to_snake_case(&name);
   RustField {
     name: field_name.clone(),
@@ -2995,6 +3022,7 @@ fn render_type_defs(defs: &[RustTypeDef], opts: &CodegenOptions) -> Result<Strin
         variants,
         doc,
         group_choice,
+        preserve_wire,
       } => {
         render_enum(
           &mut output,
@@ -3003,7 +3031,7 @@ fn render_type_defs(defs: &[RustTypeDef], opts: &CodegenOptions) -> Result<Strin
           doc,
           opts,
           &key_aliases,
-          *group_choice,
+          (*group_choice, *preserve_wire),
         )?;
       }
     }
@@ -3112,11 +3140,20 @@ fn split_generic_args(args: &str) -> Vec<String> {
 
 fn ensure_disjoint_group_keys(fields: &[RustField]) -> Result<(), CodegenError> {
   let mut routed = BTreeSet::new();
+  let direct: BTreeSet<_> = fields
+    .iter()
+    .filter(|field| !field.flatten_group && !field.flatten && !field.flatten_object)
+    .map(field_wire_key)
+    .collect();
   for field in fields.iter().filter(|field| field.flatten_group) {
     for key in &field.group_keys {
-      if !routed.insert(key) {
+      if direct.contains(key) || !routed.insert(key) {
+        let label = match key {
+          GroupKey::Text(text) => text.clone(),
+          GroupKey::Integer(value) => value.to_string(),
+        };
         return Err(CodegenError::ConfigurationError(format!(
-          "overlapping flattened group keys ('{key}') require backtracking and are not supported"
+          "overlapping flattened group keys ('{label}') require backtracking and are not supported"
         )));
       }
     }
@@ -3129,16 +3166,31 @@ fn validate_group_layout(fields: &[RustField]) -> Result<(), CodegenError> {
   if fields
     .iter()
     .any(|field| field.flatten_group || field.flatten_object)
-    && fields
-      .iter()
-      .any(|field| field.flatten || field.integer_key.is_some())
+    && fields.iter().any(|field| field.flatten)
   {
     return Err(CodegenError::ConfigurationError(
-      "flattened groups and group choices combined with typed map entries or integer literal keys are not supported"
-        .into(),
+      "flattened groups and group choices combined with typed map entries are not supported".into(),
+    ));
+  }
+  if fields.iter().any(|field| field.flatten_object)
+    && (fields.iter().any(|field| field.integer_key.is_some()) || buffers_group_map(fields))
+  {
+    return Err(CodegenError::ConfigurationError(
+      "substituted groups combined with integer literal keys are not supported".into(),
     ));
   }
   Ok(())
+}
+
+fn buffers_group_map(fields: &[RustField]) -> bool {
+  fields.iter().any(|field| field.flatten_group)
+    && fields.iter().any(|field| {
+      field.integer_key.is_some()
+        || field
+          .group_keys
+          .iter()
+          .any(|key| matches!(key, GroupKey::Integer(_)))
+    })
 }
 
 fn render_struct(
@@ -3174,7 +3226,8 @@ fn render_struct(
   // that drops CBOR tags and cannot dispatch between differently keyed maps, so
   // typed-key entries and integer literal keys decode through a generated map
   // visitor. Group-choice fields use serde's flattened enum handling instead.
-  let custom_de = fields.iter().any(|f| f.flatten || f.integer_key.is_some());
+  let buffered_groups = buffers_group_map(fields);
+  let custom_de = buffered_groups || fields.iter().any(|f| f.flatten || f.integer_key.is_some());
   let derives = if custom_de {
     "Clone, Debug, serde::Serialize"
   } else {
@@ -3188,8 +3241,24 @@ fn render_struct(
     writeln!(output, "#[non_exhaustive]")?;
   }
   writeln!(output, "pub struct {} {{", name)?;
-  render_struct_fields(output, name, fields, &field_specs, tag_mod)?;
-  if custom_de {
+  render_struct_fields(
+    output,
+    name,
+    fields,
+    &field_specs,
+    tag_mod,
+    !buffered_groups,
+  )?;
+  if buffered_groups {
+    render_buffered_group_deserialize(
+      output,
+      name,
+      fields,
+      &field_specs,
+      tag_mod,
+      deny_unknown_fields,
+    )?;
+  } else if custom_de {
     render_flatten_deserialize(output, name, fields, &field_specs, tag_mod)?;
   }
   Ok(())
@@ -3201,9 +3270,10 @@ fn render_struct_fields(
   fields: &[RustField],
   specs: &[Option<String>],
   tag_mod: &str,
+  route_text_fields: bool,
 ) -> Result<(), CodegenError> {
   for (field, spec) in fields.iter().zip(specs) {
-    if field.flatten_group {
+    if route_text_fields && field.flatten_group {
       writeln!(
         output,
         "    #[serde(deserialize_with = {:?})]",
@@ -3219,7 +3289,7 @@ fn render_struct_fields(
   for (field, spec) in fields.iter().zip(specs) {
     if let Some(key) = field.integer_key {
       render_integer_field_serializer(output, name, field, key, spec.as_deref(), tag_mod)?;
-    } else if field.flatten_group {
+    } else if route_text_fields && field.flatten_group {
       render_group_field_deserializer(output, name, field)?;
     }
   }
@@ -3250,7 +3320,14 @@ fn render_group_field_deserializer(
   writeln!(
     output,
     "            self.0.deserialize_struct(\"CDDL group choice\", &{:?}, visitor)",
-    field.group_keys
+    field
+      .group_keys
+      .iter()
+      .filter_map(|key| match key {
+        GroupKey::Text(text) => Some(text.as_str()),
+        GroupKey::Integer(_) => None,
+      })
+      .collect::<Vec<_>>()
   )?;
   writeln!(output, "        }}")?;
   writeln!(
@@ -3278,6 +3355,117 @@ fn render_group_field_deserializer(
     )?;
   }
   writeln!(output, "}}")?;
+  Ok(())
+}
+
+fn render_buffered_group_deserialize(
+  output: &mut String,
+  name: &str,
+  fields: &[RustField],
+  specs: &[Option<String>],
+  tag_mod: &str,
+  deny_unknown_fields: bool,
+) -> Result<(), CodegenError> {
+  writeln!(
+    output,
+    "impl<'de> serde::Deserialize<'de> for {name} {{
+    fn deserialize<__CddlD: serde::Deserializer<'de>>(d: __CddlD) -> Result<Self, __CddlD::Error> {{
+        use ciborium::Value as __CddlValue;
+        use serde::de::Error as _;
+        let __CddlValue::Map(entries) = <__CddlValue as serde::Deserialize>::deserialize(d)? else {{
+            return Err(__CddlD::Error::custom(\"expected a CDDL map\"));
+        }};"
+  )?;
+  for (i, (field, spec)) in fields.iter().zip(specs).enumerate() {
+    if field.flatten_group {
+      writeln!(output, "        let mut __f{i} = Vec::new();")?;
+    } else {
+      render_flatten_value_wrapper(output, i, field, spec.clone(), tag_mod)?;
+      writeln!(output, "        let mut __f{i} = None;")?;
+    }
+  }
+  render_buffered_group_routes(output, fields, deny_unknown_fields)?;
+  writeln!(output, "        Ok(Self {{")?;
+  for (i, field) in fields.iter().enumerate() {
+    if field.flatten_group {
+      let value =
+        format!("__CddlValue::Map(__f{i}).deserialized().map_err(__CddlD::Error::custom)?");
+      let value = if field.is_optional {
+        format!("if __f{i}.is_empty() {{ None }} else {{ Some({value}) }}")
+      } else {
+        value
+      };
+      writeln!(output, "            {}: {value},", field.name)?;
+    } else {
+      render_flatten_field_init(output, i, field)?;
+    }
+  }
+  writeln!(output, "        }})\n    }}\n}}")?;
+  Ok(())
+}
+
+fn render_buffered_group_routes(
+  output: &mut String,
+  fields: &[RustField],
+  deny_unknown_fields: bool,
+) -> Result<(), CodegenError> {
+  let mut text = String::new();
+  let mut integers = String::new();
+  for (i, field) in fields.iter().enumerate() {
+    let keys = if field.flatten_group {
+      field.group_keys.clone()
+    } else {
+      vec![field_wire_key(field)]
+    };
+    for key in keys {
+      match key {
+        GroupKey::Text(key) => writeln!(text, "                    {key:?} => Some({i}),")?,
+        GroupKey::Integer(key) => {
+          writeln!(integers, "                    {key}i128 => Some({i}),")?
+        }
+      }
+    }
+  }
+  writeln!(
+    output,
+    "        for (key, value) in entries {{
+            let route = match &key {{
+                __CddlValue::Text(key) => match key.as_str() {{
+{text}                    _ => None,
+                }},
+                __CddlValue::Integer(key) => match i128::from(*key) {{
+{integers}                    _ => None,
+                }},
+                _ => None,
+            }};
+            match route {{"
+  )?;
+  for (i, field) in fields.iter().enumerate() {
+    if field.flatten_group {
+      writeln!(
+        output,
+        "                Some({i}) => __f{i}.push((key, value)),"
+      )?;
+    } else {
+      writeln!(
+        output,
+        "                Some({i}) => {{
+                    if __f{i}.is_some() {{ return Err(__CddlD::Error::duplicate_field({:?})); }}
+                    __f{i} = Some(value.deserialized::<__CddlValue{i}>().map_err(__CddlD::Error::custom)?.0);
+                }},",
+        field.original_name
+      )?;
+    }
+  }
+  let unknown = if deny_unknown_fields {
+    "return Err(__CddlD::Error::custom(\"unknown CDDL group key\"))"
+  } else {
+    "{}"
+  };
+  writeln!(
+    output,
+    "                _ => {unknown},\n            }}\n        }}"
+  )?;
   Ok(())
 }
 
@@ -3795,8 +3983,9 @@ fn render_enum(
   doc: &[String],
   opts: &CodegenOptions,
   aliases: &BTreeMap<String, String>,
-  group_choice: bool,
+  layout: (bool, bool),
 ) -> Result<(), CodegenError> {
+  let (group_choice, preserve_wire) = layout;
   let mut opts = opts.clone();
   opts.other_variant &= !group_choice;
   let opts = &opts;
@@ -3816,9 +4005,14 @@ fn render_enum(
   }
 
   render_doc(output, doc, "")?;
+  let deserialize_derive = if preserve_wire {
+    ""
+  } else {
+    ", serde::Deserialize"
+  };
   writeln!(
     output,
-    "#[derive(Clone, Debug, serde::Deserialize, serde::Serialize{})]",
+    "#[derive(Clone, Debug{deserialize_derive}, serde::Serialize{})]",
     enum_key_derives(variants, aliases)
   )?;
   writeln!(output, "#[serde(untagged)]")?;
@@ -3832,6 +4026,40 @@ fn render_enum(
     writeln!(output, "    Other(String),")?;
   }
   writeln!(output, "}}")?;
+  if preserve_wire {
+    render_buffered_group_enum_deserialize(output, name, variants)?;
+  }
+  Ok(())
+}
+
+fn render_buffered_group_enum_deserialize(
+  output: &mut String,
+  name: &str,
+  variants: &[RustEnumVariant],
+) -> Result<(), CodegenError> {
+  writeln!(
+    output,
+    "impl<'de> serde::Deserialize<'de> for {name} {{
+    fn deserialize<__CddlD: serde::Deserializer<'de>>(d: __CddlD) -> Result<Self, __CddlD::Error> {{
+        let value = <ciborium::Value as serde::Deserialize>::deserialize(d)?;
+        if matches!(value, ciborium::Value::Map(_)) {{"
+  )?;
+  for variant in variants {
+    if let Some(inner) = &variant.inner_type {
+      writeln!(
+        output,
+        "            if let Ok(v) = value.deserialized::<{inner}>() {{ return Ok(Self::{}(v)); }}",
+        variant.name
+      )?;
+    }
+  }
+  writeln!(
+    output,
+    "        }}
+        Err(serde::de::Error::custom(\"no matching CDDL group alternative\"))
+    }}
+}}"
+  )?;
   Ok(())
 }
 
