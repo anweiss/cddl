@@ -1,4 +1,4 @@
-#![cfg(all(feature = "json", feature = "cbor"))]
+#![cfg(all(feature = "json", feature = "cbor", not(target_arch = "wasm32")))]
 
 #[test]
 fn regexp_preserves_shorthands_and_escaped_backslashes() {
@@ -16,12 +16,24 @@ fn regexp_preserves_shorthands_and_escaped_backslashes() {
       let mut cbor = Vec::new();
       ciborium::into_writer(&value, &mut cbor).unwrap();
       assert_eq!(
-        cddl::validate_json_from_str(&schema, &json, None).is_ok(),
+        cddl::validate_json_from_str(
+          &schema,
+          &json,
+          #[cfg(feature = "additional-controls")]
+          None,
+        )
+        .is_ok(),
         valid,
         "{pattern}: {value:?}"
       );
       assert_eq!(
-        cddl::validate_cbor_from_slice(&schema, &cbor, None).is_ok(),
+        cddl::validate_cbor_from_slice(
+          &schema,
+          &cbor,
+          #[cfg(feature = "additional-controls")]
+          None,
+        )
+        .is_ok(),
         valid,
         "{pattern}: {value:?}"
       );
