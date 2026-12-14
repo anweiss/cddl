@@ -28,6 +28,35 @@ use crate::validator::control::{
 /// cbor validation Result
 pub type Result<T> = std::result::Result<(), Error<T>>;
 
+const MAX_MAP_UNWRAP_DEPTH: usize = 32;
+const MAX_MAP_UNWRAP_REPLAYS: usize = 4096;
+
+#[derive(Default)]
+struct MapUnwrapChoices {
+  path: Vec<usize>,
+  widths: Vec<usize>,
+}
+
+impl MapUnwrapChoices {
+  fn select(&mut self, width: usize) -> usize {
+    let index = self.widths.len();
+    self.widths.push(width);
+    self.path.get(index).copied().unwrap_or(0)
+  }
+
+  fn advance(&mut self) -> bool {
+    self.path.resize(self.widths.len(), 0);
+    for (index, width) in self.widths.drain(..).enumerate().rev() {
+      if self.path[index] + 1 < width {
+        self.path[index] += 1;
+        self.path.truncate(index + 1);
+        return true;
+      }
+    }
+    false
+  }
+}
+
 /// cbor validation error
 #[derive(Debug)]
 pub enum Error<T: std::fmt::Debug> {
@@ -238,6 +267,7 @@ pub struct CBORValidator<'a> {
   // ownership ledger. CBOR key equivalence is a separate validity concern and
   // must never determine whether a pair is available or accounted for.
   claimed_map_entries: Vec<usize>,
+  map_unwrap_choices: Option<Arc<Mutex<MapUnwrapChoices>>>,
   // Direct non-repeating claims used by physical-pair allocation. Each claim
   // retains the member context needed for transactional reassignment.
   single_entry_claims: Vec<SingleMapEntryClaim<'a>>,
@@ -367,6 +397,7 @@ impl<'a> CBORValidator<'a> {
       object_value: None,
       cut_value: None,
       claimed_map_entries: Vec::new(),
+      map_unwrap_choices: None,
       single_entry_claims: Vec::new(),
       active_single_entry_claim: None,
       probing_single_entry_assignment: false,
@@ -393,6 +424,7 @@ impl<'a> CBORValidator<'a> {
       object_value: None,
       cut_value: None,
       claimed_map_entries: Vec::new(),
+      map_unwrap_choices: None,
       single_entry_claims: Vec::new(),
       active_single_entry_claim: None,
       probing_single_entry_assignment: false,
@@ -419,6 +451,7 @@ impl<'a> CBORValidator<'a> {
       object_value: None,
       cut_value: None,
       claimed_map_entries: Vec::new(),
+      map_unwrap_choices: None,
       single_entry_claims: Vec::new(),
       active_single_entry_claim: None,
       probing_single_entry_assignment: false,
@@ -445,6 +478,7 @@ impl<'a> CBORValidator<'a> {
       object_value: None,
       cut_value: None,
       claimed_map_entries: Vec::new(),
+      map_unwrap_choices: None,
       single_entry_claims: Vec::new(),
       active_single_entry_claim: None,
       probing_single_entry_assignment: false,
@@ -2116,36 +2150,106 @@ impl<'a> CBORValidator<'a> {
     Ok(true)
   }
 
-  fn visit_map_group_with_occurrence<T: std::fmt::Debug + 'static>(
+  fn visit_map_group_with_occurrence<T: std::fmt::Debug + 'static, F>(
     &mut self,
-    occur: Option<&Occurrence<'a>>,
-    group: &Group<'a>,
+    min: usize,
+    max: Option<usize>,
+    mut visit: F,
   ) -> visitor::Result<Error<T>>
   where
     cbor::Error<T>: From<cbor::Error<std::io::Error>>,
+    F: FnMut(&mut Self) -> visitor::Result<Error<T>>,
   {
-    let (min, max) = occurrence_bounds(occur.map(|o| o.occur));
     let prior_occurrence = self.state.occurrence;
     let mut matched = 0;
     while max.is_none_or(|max| matched < max) {
       let checkpoint = self.clone();
       // Repetition applies to the group as a whole, not its individual keys.
       self.state.occurrence = None;
-      let result = self.visit_group(group);
+      let result = visit(self);
       self.state.occurrence = prior_occurrence;
       result?;
       if self.errors.len() > checkpoint.errors.len() {
-        if matched >= min {
-          *self = checkpoint;
+        let errors = self.errors.split_off(checkpoint.errors.len());
+        *self = checkpoint;
+        if matched < min {
+          self.extend_unique_errors(errors);
         }
-        break;
+        return Ok(());
       }
       if self.claimed_map_entries.len() == checkpoint.claimed_map_entries.len() {
-        break;
+        // A successful empty group can meet the remaining minimum without
+        // re-visiting the same input.
+        return Ok(());
       }
       matched += 1;
     }
+    if matched < min {
+      self.add_error(format!("expected at least {min} map group occurrences"));
+    }
     Ok(())
+  }
+
+  fn visit_unwrapped_group<T: std::fmt::Debug + 'static>(
+    &mut self,
+    group: &Group<'a>,
+  ) -> visitor::Result<Error<T>>
+  where
+    cbor::Error<T>: From<cbor::Error<std::io::Error>>,
+  {
+    if let Some(search) = &self.map_unwrap_choices {
+      if group.group_choices.len() > 1 {
+        let index = search
+          .lock()
+          .expect("map unwrap choices lock")
+          .select(group.group_choices.len());
+        self.state.is_multi_group_choice = true;
+        return self.visit_group_choice(&group.group_choices[index]);
+      }
+    }
+    self.visit_group(group)
+  }
+
+  fn visit_map_unwrap<T: std::fmt::Debug + 'static>(
+    &mut self,
+    target: &MapUnwrap<'a, '_>,
+    occurrence: Option<&Occurrence<'a>>,
+  ) -> visitor::Result<Error<T>>
+  where
+    cbor::Error<T>: From<cbor::Error<std::io::Error>>,
+  {
+    let (min, max) = occurrence_bounds(occurrence.map(|o| o.occur));
+    if max == Some(0) && min == 0 {
+      return Ok(());
+    }
+    let marker = target.recursion_marker(&self.state, self.claimed_map_entries.len());
+    if self.state.visited_rules.contains(&marker) {
+      if min != 0 {
+        self.add_error("recursive map unwrap without consuming a map entry".into());
+      }
+      return Ok(());
+    }
+    if self
+      .state
+      .visited_rules
+      .iter()
+      .filter(|rule| rule.starts_with(MAP_UNWRAP_MARKER))
+      .take(MAX_MAP_UNWRAP_DEPTH)
+      .count()
+      == MAX_MAP_UNWRAP_DEPTH
+    {
+      return Err(Error::from_validator(
+        self,
+        "map unwrap recursion limit exceeded".into(),
+      ));
+    }
+    let scope = target
+      .enter(&mut self.state, marker)
+      .map_err(|reason| Error::from_validator(self, reason.to_string()))?;
+    let result =
+      self.visit_map_group_with_occurrence(min, max, |v| v.visit_unwrapped_group(&target.group));
+    scope.restore(&mut self.state);
+    result
   }
 
   fn visit_closed_group_entry<T: std::fmt::Debug + 'static>(
@@ -2157,12 +2261,7 @@ impl<'a> CBORValidator<'a> {
   {
     if let (GroupEntry::ValueMemberKey { ge, .. }, Value::Map(_)) = (entry, &self.cbor) {
       if let Some(target) = MapUnwrap::from_entry(self.state.cddl, ge) {
-        let scope = target
-          .enter(&mut self.state)
-          .map_err(|reason| Error::from_validator(self, reason.to_string()))?;
-        let result = self.visit_map_group_with_occurrence(ge.occur.as_ref(), target.group);
-        scope.restore(&mut self.state);
-        return result;
+        return self.visit_map_unwrap(&target, ge.occur.as_ref());
       }
       if let Some((key_type, alternatives, is_cut)) =
         choice_member_key_for_depth(&self.state, ge, map_key_depth(&self.cbor))
@@ -2701,33 +2800,13 @@ impl<'a> CBORValidator<'a> {
     for group_choice in group.group_choices.iter() {
       let mut candidate = checkpoint.clone();
       candidate.errors.clear();
-      let error_count = candidate.errors.len();
-      candidate.visit_group_choice(group_choice)?;
-
-      let mut has_parent_visible_unexpected_key = false;
-      if candidate.errors.len() == error_count {
-        if let Some(keys) = map_keys {
-          for (entry_index, key) in keys.iter().enumerate() {
-            if Self::is_unconsumed_map_entry(entry_index, &candidate.claimed_map_entries) {
-              // Preserve the parent's existing no-retry behavior for an
-              // ordinary unmatched key. Retry only when the new multiplicity
-              // check exposes an equivalent physical pair that the parent's
-              // membership check would have hidden.
-              let has_claimed_equivalent_key = candidate
-                .claimed_map_entries
-                .iter()
-                .filter_map(|claimed_index| keys.get(*claimed_index))
-                .any(|claimed_key| claimed_key == key);
-              if !has_claimed_equivalent_key {
-                has_parent_visible_unexpected_key = true;
-              }
-              candidate.add_error(format!("unexpected key {:?}", key));
-            }
-          }
-        }
-      }
-
-      if has_parent_visible_unexpected_key || candidate.errors.len() == error_count {
+      let committed = if let Some(keys) = map_keys {
+        candidate.visit_map_choice(group_choice, keys)?
+      } else {
+        candidate.visit_group_choice(group_choice)?;
+        candidate.errors.is_empty()
+      };
+      if committed {
         let errors = std::mem::replace(&mut candidate.errors, checkpoint.errors.clone());
         candidate.extend_unique_errors(errors);
         *self = candidate;
@@ -2741,6 +2820,67 @@ impl<'a> CBORValidator<'a> {
     self.errors.truncate(initial_error_count);
     self.extend_unique_errors(choice_errors);
     Ok(())
+  }
+
+  fn visit_map_choice<T: std::fmt::Debug + 'static>(
+    &mut self,
+    choice: &GroupChoice<'a>,
+    keys: &[Value],
+  ) -> std::result::Result<bool, Error<T>>
+  where
+    cbor::Error<T>: From<cbor::Error<std::io::Error>>,
+  {
+    let checkpoint = self.clone();
+    let search = Arc::new(Mutex::new(MapUnwrapChoices::default()));
+    // Keep retrying unwrap arms until the entire enclosing group, including
+    // its siblings and map coverage, agrees on the pair assignments.
+    let mut failures = Vec::new();
+    let mut seen = HashSet::new();
+    let mut parent_visible = false;
+    for _ in 0..=MAX_MAP_UNWRAP_REPLAYS {
+      self.map_unwrap_choices = Some(search.clone());
+      self.visit_group_choice(choice)?;
+      self.map_unwrap_choices = checkpoint.map_unwrap_choices.clone();
+      if self.errors.is_empty() {
+        parent_visible |= self.check_unclaimed_map_pairs(keys);
+        if self.errors.is_empty() {
+          return Ok(true);
+        }
+      }
+      failures.extend(
+        self
+          .errors
+          .drain(..)
+          .filter(|error| seen.insert(error.clone())),
+      );
+      if !search.lock().expect("map unwrap choices lock").advance() {
+        self.errors = failures;
+        return Ok(parent_visible);
+      }
+      *self = checkpoint.clone();
+    }
+    Err(Error::from_validator(
+      self,
+      "map unwrap choice replay limit exceeded".into(),
+    ))
+  }
+
+  fn check_unclaimed_map_pairs(&mut self, keys: &[Value]) -> bool {
+    let mut has_parent_visible_unexpected_key = false;
+    for (index, key) in keys.iter().enumerate() {
+      if Self::is_unconsumed_map_entry(index, &self.claimed_map_entries) {
+        // Do not retry ordinary outer group choices just because of uncovered
+        // keys; this preserves the existing behavior for maps without unwraps.
+        let equivalent = self
+          .claimed_map_entries
+          .iter()
+          .filter_map(|claimed| keys.get(*claimed))
+          .any(|claimed_key| claimed_key == key);
+        has_parent_visible_unexpected_key |= !equivalent;
+        self.add_error(format!("unexpected key {:?}", key));
+      }
+    }
+    has_parent_visible_unexpected_key
   }
 }
 
@@ -5435,11 +5575,11 @@ where
     occur: Option<&Occurrence<'a>>,
     g: &Group<'a>,
   ) -> visitor::Result<Error<T>> {
-    let may_be_absent = occurrence_bounds(occur.map(|o| o.occur)).0 == 0;
-    if !may_be_absent || !matches!(self.cbor, Value::Map(_)) {
+    let (min, max) = occurrence_bounds(occur.map(|o| o.occur));
+    if min != 0 || !matches!(self.cbor, Value::Map(_)) {
       return walk_inline_group_entry(self, occur, g);
     }
-    self.visit_map_group_with_occurrence(occur, g)
+    self.visit_map_group_with_occurrence(min, max, |v| v.visit_group(g))
   }
 
   fn visit_memberkey(&mut self, mk: &MemberKey<'a>) -> visitor::Result<Error<T>> {
