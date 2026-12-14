@@ -14,6 +14,11 @@ fn hexfloat_literals_preserve_exact_binary_values() {
     ("root = 0x1.fffffffffffffp1023", f64::MAX.to_bits()),
     ("root = 0x1p-1022", f64::MIN_POSITIVE.to_bits()),
     ("root = 0x1.0p-1074", 1),
+    ("root = 0x1.8p-1068", 96),
+    (
+      "root = 0x0.fffffffffffffp-1022",
+      f64::MIN_POSITIVE.to_bits() - 1,
+    ),
   ] {
     let cddl = cddl_from_str(input, false).unwrap();
     let Rule::Type { rule, .. } = &cddl.rules[0] else {
@@ -32,6 +37,9 @@ fn hexfloat_literals_reject_inexact_binary_values() {
     "root = 0x1p1024",
     "root = 0x1p-1075",
     "root = 0x1.00000000000001p0",
+    "root = 0x11111111111111111p0",
+    "root = 0x10000000000000001p0",
+    "root = 0x1.fffffffffffff8p1023",
     "root = 0x1p99999999999999999999",
   ] {
     assert!(cddl_from_str(input, false).is_err(), "{}", input);

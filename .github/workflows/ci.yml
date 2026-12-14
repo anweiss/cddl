@@ -125,14 +125,17 @@ jobs:
         if: matrix.os == 'ubuntu-latest'
         # The no_std rlib needs a test harness to provide the allocator and panic handler.
         run: |
-          cargo +${{ matrix.rust_toolchain }} rustc --locked -p cddl --lib \
-            --no-default-features --features _build-parser,ast-span \
-            --crate-type rlib --target-dir target/no-std-hexfloat
-          rustc +${{ matrix.rust_toolchain }} --edition 2018 --test tests/hexfloat.rs \
-            --extern cddl=target/no-std-hexfloat/debug/libcddl.rlib \
-            -L dependency=target/no-std-hexfloat/debug/deps \
-            -o target/no-std-hexfloat/debug/hexfloat
-          target/no-std-hexfloat/debug/hexfloat
+          for features in _build-parser _build-parser,ast-span; do
+            target="target/no-std-hexfloat/$features"
+            cargo +${{ matrix.rust_toolchain }} rustc --locked -p cddl --lib \
+              --no-default-features --features "$features" \
+              --crate-type rlib --target-dir "$target"
+            rustc +${{ matrix.rust_toolchain }} --edition 2018 --test tests/hexfloat.rs \
+              --extern "cddl=$target/debug/libcddl.rlib" \
+              -L "dependency=$target/debug/deps" \
+              -o "$target/debug/hexfloat"
+            "$target/debug/hexfloat"
+          done
 
   wasm-test-suite:
     name: wasm test suite
