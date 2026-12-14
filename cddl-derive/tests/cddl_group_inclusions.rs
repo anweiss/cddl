@@ -7,18 +7,12 @@ cddl_typegen!("tests/fixtures/group_inclusions.cddl");
 fn numeric_choices_preserve_integer_keys_and_byte_strings() {
   use cddl_codegen_rust::cddl::validator::validate_cbor_from_slice;
 
+  let schema = "numeric-choice = { ? 1 => int, ? (5 => bstr // 6 => bstr) }";
   for wire in [
     &[0xa0][..],
     &[0xa2, 1, 0x20, 5, 0x41, 0xaa],
     &[0xa2, 1, 0x20, 6, 0x41, 0xaa],
   ] {
-    // Validate the selected branch in isolation: the core validator currently
-    // rejects the second alternative of the combined inline group.
-    let schema = if wire.get(3) == Some(&6) {
-      "numeric-choice = { ? 1 => int, ? 6 => bstr }"
-    } else {
-      "numeric-choice = { ? 1 => int, ? 5 => bstr }"
-    };
     validate_cbor_from_slice(schema, wire, None).unwrap();
     let item: NumericChoice = ciborium::from_reader(wire).unwrap();
     let mut encoded = Vec::new();
