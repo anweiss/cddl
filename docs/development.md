@@ -62,10 +62,10 @@ MSRV checks and the downstream consumer test. Do not use `npm audit fix
 Dependabot's seven-day cooldown applies to ordinary updates, not urgent
 security updates.
 
-The root, extension and client npm projects override minimatch to 11.0.3 for
-GHSA-g3hv-75wg-m249, and the extension and client use glob 14.0.3 for
-GHSA-3g3m-2fjr-6pw4. Run `npm run test:dependencies` after changing these
-overrides; it exercises the matching and discovery APIs the affected tools use.
+The root, extension and client npm projects pin patched minimatch releases;
+the extension and client also constrain glob. Run `npm run test:dependencies`
+after changing these overrides. It exercises the matching and discovery APIs
+the affected tools use.
 
 minimatch 11 removed `makeRe()`, which vscode-languageclient 10.1.2 and 11.0.0
 still call to reject empty patterns. The client's `postinstall` script,
