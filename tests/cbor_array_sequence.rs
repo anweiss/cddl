@@ -11,6 +11,7 @@
 //!   instances accepted. Fixed by the array sequence matcher.
 #![cfg(feature = "std")]
 #![cfg(feature = "cbor")]
+#![cfg(not(feature = "lsp"))]
 #![cfg(not(target_arch = "wasm32"))]
 
 use cddl::validate_cbor_from_slice;

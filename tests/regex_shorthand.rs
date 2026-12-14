@@ -1,4 +1,9 @@
-#![cfg(all(feature = "json", feature = "cbor", not(target_arch = "wasm32")))]
+#![cfg(all(
+  feature = "json",
+  feature = "cbor",
+  not(feature = "lsp"),
+  not(target_arch = "wasm32")
+))]
 
 #[test]
 fn regexp_preserves_shorthands_and_escaped_backslashes() {
