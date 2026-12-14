@@ -170,7 +170,7 @@ fn unwrap_keeps_finite_arms_of_recursive_generic_aliases() {
 }
 
 #[test]
-fn unwrap_retries_choices_and_repetitions_with_required_siblings() {
+fn unwrap_retries_choices_with_required_siblings() {
   check(
     "r = { ~m, b: tstr }\nm = { (b: tstr // a: tstr) }",
     r#"{"a":"x","b":"y"}"#,
@@ -187,18 +187,36 @@ fn unwrap_retries_choices_and_repetitions_with_required_siblings() {
     true,
   );
   check("r = { ~m // a: int }\nm = {}", r#"{"a":1}"#, true);
+}
+
+#[test]
+fn unwrap_repetition_keeps_claimed_entries() {
   for occurrence in ["?", "*", "+", "1*2"] {
+    let conflicting = format!("r = {{ {occurrence} ~m, a: int }}\nm = {{ tstr => int }}");
+    check(&conflicting, r#"{"a":1}"#, false);
     check(
-      &format!("r = {{ {occurrence} ~m, a: int }}\nm = {{ tstr => int }}"),
+      &format!("r = {{ {occurrence} ~m, a: int }}\nm = {{ b: int }}"),
       r#"{"b":2,"a":1}"#,
       true,
     );
   }
-  check(
-    "r = { * ~m, a: int }\nm = { tstr => int }",
-    r#"{"a":1}"#,
-    true,
-  );
+}
+
+#[test]
+fn unwrap_matches_bound_inline_arrays() {
+  let items = "r = box<[int, tstr]>\nbox<T> = [~T, bool]\nT = [bool]";
+  check(items, r#"[1,"a",true]"#, true);
+  check(items, r#"[[1,"a"],true]"#, false);
+  check(items, r#"[true,true]"#, false);
+
+  let choices = "r = box<([int] / [tstr])>\nbox<T> = [~T, bool]";
+  check(choices, r#"[1,true]"#, true);
+  check(choices, r#"["a",true]"#, true);
+  check(choices, r#"[false,true]"#, false);
+
+  let value = "r = box<[int]>\nbox<T> = ~T";
+  check(value, "[1]", true);
+  check(value, "[true]", false);
 }
 
 #[test]

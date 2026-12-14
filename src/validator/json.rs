@@ -1072,7 +1072,7 @@ impl<'a> JSONValidator<'a> {
         if let Some((min, max)) = repeated_named_unwrap_bounds(&self.state, entry) {
           let mut once = ge.clone();
           once.occur = None;
-          return self.visit_map_group_repetitions(min, max, true, |validator| {
+          return self.visit_map_group_repetitions(min, max, |validator| {
             validator.visit_type_groupname_entry(&once)
           });
         }
@@ -1838,7 +1838,7 @@ impl<'a> JSONValidator<'a> {
     }
     let _depth = self.enter_map_rule()?;
     let scope = MapUnwrap::enter(&mut self.state, marker);
-    let result = self.visit_map_group_repetitions(min, max, true, |v| v.visit_group(&target.group));
+    let result = self.visit_map_group_repetitions(min, max, |v| v.visit_group(&target.group));
     scope.restore(&mut self.state);
     result
   }
@@ -1847,14 +1847,13 @@ impl<'a> JSONValidator<'a> {
   where
     F: FnMut(&mut Self) -> Result,
   {
-    self.visit_map_group_repetitions(0, max, false, visit)
+    self.visit_map_group_repetitions(0, max, visit)
   }
 
   fn visit_map_group_repetitions<F>(
     &mut self,
     min: usize,
     max: Option<usize>,
-    replay: bool,
     mut visit: F,
   ) -> Result
   where
@@ -1888,21 +1887,6 @@ impl<'a> JSONValidator<'a> {
         // A successful empty group can meet the remaining minimum.
         self.state.occurrence = prior_occurrence;
         return Ok(());
-      }
-      if replay && count >= min {
-        match self.planned_group_choice(2) {
-          Ok(Some(1)) => {
-            self.rollback_optional_map_checkpoint(checkpoint);
-            self.state.occurrence = prior_occurrence;
-            return Ok(());
-          }
-          Err(error) => {
-            self.restore_map_checkpoint(group_checkpoint);
-            self.state.occurrence = prior_occurrence;
-            return Err(error);
-          }
-          _ => (),
-        }
       }
       count += 1;
     }
@@ -2900,35 +2884,20 @@ impl<'a> JSONValidator<'a> {
         // referenced rule's group as a subsequence, not as a single element
         // (a member key, being annotation-only in an array context, does not
         // change this)
-        if ge.entry_type.type_choices.len() == 1 {
-          let tc = &ge.entry_type.type_choices[0];
-          if tc.type1.operator.is_none() {
-            if let Type2::Unwrap {
-              ident,
-              generic_args,
-              ..
-            } = &tc.type1.type2
-            {
-              if let Some(rule) = unwrap_rule_from_ident(self.state.cddl, ident) {
-                if let Rule::Type { rule: trule, .. } = rule {
-                  if trule
-                    .value
-                    .type_choices
-                    .iter()
-                    .any(|tc| matches!(tc.type1.type2, Type2::Array { .. } | Type2::Map { .. }))
-                  {
-                    return self.seq_match_unwrap(
-                      ident,
-                      generic_args.as_ref(),
-                      rule,
-                      elems,
-                      cursor,
-                      ctx,
-                    );
-                  }
+        if let Some((ident, args)) = unwrap_operand(&ge.entry_type) {
+          if let Some(operand) = inline_unwrap_operand(ident, args) {
+            let mut groups = inline_unwrap_groups(operand).peekable();
+            if groups.peek().is_some() {
+              for group in groups {
+                let result = self.seq_match_group(group, elems, cursor, ctx)?;
+                if result.is_some() {
+                  return Ok(result);
                 }
               }
+              return Ok(None);
             }
+          } else if let Some(rule) = unwrap_sequence_rule(self.state.cddl, ident) {
+            return self.seq_match_unwrap(ident, args, rule, elems, cursor, ctx);
           }
         }
 
@@ -4389,6 +4358,11 @@ impl<'a> Visitor<'a, '_, Error> for JSONValidator<'a> {
         generic_args,
         ..
       } => {
+        if let Some(operand) = inline_unwrap_operand(ident, generic_args.as_ref()) {
+          if !inline_unwrap_choices(operand).is_empty() {
+            return self.visit_type1(operand);
+          }
+        }
         // Per
         // https://github.com/w3c/did-spec-registries/pull/138#issuecomment-719739215,
         // strip tag and validate underlying type
@@ -4976,7 +4950,7 @@ impl<'a> Visitor<'a, '_, Error> for JSONValidator<'a> {
     if let (Some(member), Some(occurrence)) = (self.batchable_map_member(g, None, self, 0), occur) {
       return self.visit_batched_map_member(member, occurrence);
     }
-    self.visit_map_group_repetitions(min, max, min > 0, |validator| validator.visit_group(g))
+    self.visit_map_group_repetitions(min, max, |validator| validator.visit_group(g))
   }
 
   fn visit_memberkey(&mut self, mk: &MemberKey<'a>) -> visitor::Result<Error> {

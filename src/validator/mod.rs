@@ -721,7 +721,7 @@ pub fn unwrap_rule_from_ident<'a>(cddl: &'a CDDL, ident: &Identifier) -> Option<
 #[cfg(any(feature = "json", feature = "cbor"))]
 const MAP_UNWRAP_MARKER: &str = "#map-unwrap\0";
 
-const INLINE_MAP_UNWRAP: &str = "#inline-map-unwrap\0";
+const INLINE_UNWRAP: &str = "#inline-unwrap\0";
 
 #[cfg(any(feature = "json", feature = "cbor"))]
 const MAX_MAP_UNWRAP_DEPTH: usize = 32;
@@ -730,20 +730,81 @@ const MAX_MAP_UNWRAP_DEPTH: usize = 32;
 fn map_unwrap_operand<'a, 'b>(
   entry: &'b ValueMemberKeyEntry<'a>,
 ) -> Option<(&'b Identifier<'a>, Option<&'b GenericArgs<'a>>)> {
-  let [choice] = entry.entry_type.type_choices.as_slice() else {
+  if entry.member_key.is_some() {
+    return None;
+  }
+  unwrap_operand(&entry.entry_type)
+}
+
+#[cfg(any(feature = "json", feature = "cbor"))]
+fn unwrap_operand<'a, 'b>(
+  value: &'b Type<'a>,
+) -> Option<(&'b Identifier<'a>, Option<&'b GenericArgs<'a>>)> {
+  let [choice] = value.type_choices.as_slice() else {
     return None;
   };
-  if entry.member_key.is_some() || choice.type1.operator.is_some() {
-    return None;
-  }
-  match &choice.type1.type2 {
-    Type2::Unwrap {
-      ident,
-      generic_args,
-      ..
-    } => Some((ident, generic_args.as_ref())),
+  match (&choice.type1.operator, &choice.type1.type2) {
+    (
+      None,
+      Type2::Unwrap {
+        ident,
+        generic_args,
+        ..
+      },
+    ) => Some((ident, generic_args.as_ref())),
     _ => None,
   }
+}
+
+#[cfg(any(feature = "json", feature = "cbor"))]
+fn inline_unwrap_operand<'a, 'b>(
+  ident: &Identifier<'a>,
+  args: Option<&'b GenericArgs<'a>>,
+) -> Option<&'b Type1<'a>> {
+  let [argument] = args?.args.as_slice() else {
+    return None;
+  };
+  (ident.ident == INLINE_UNWRAP).then_some(argument.arg.as_ref())
+}
+
+#[cfg(any(feature = "json", feature = "cbor"))]
+fn inline_unwrap_choices<'a, 'b>(operand: &'b Type1<'a>) -> Vec<&'b Type1<'a>> {
+  let mut pending = vec![operand];
+  let mut choices = Vec::new();
+  while let Some(choice) = pending.pop() {
+    match &choice.type2 {
+      Type2::ParenthesizedType { pt, .. } if choice.operator.is_none() => {
+        pending.extend(pt.type_choices.iter().rev().map(|choice| &choice.type1));
+      }
+      Type2::Array { .. } | Type2::Map { .. } | Type2::TaggedData { .. } => choices.push(choice),
+      _ => {}
+    }
+  }
+  choices
+}
+
+#[cfg(any(feature = "json", feature = "cbor"))]
+fn inline_unwrap_groups<'a, 'b>(operand: &'b Type1<'a>) -> impl Iterator<Item = &'b Group<'a>> {
+  inline_unwrap_choices(operand)
+    .into_iter()
+    .filter_map(|choice| match (&choice.operator, &choice.type2) {
+      (None, Type2::Array { group, .. } | Type2::Map { group, .. }) => Some(group),
+      _ => None,
+    })
+}
+
+#[cfg(any(feature = "json", feature = "cbor"))]
+fn unwrap_sequence_rule<'a>(cddl: &'a CDDL<'a>, ident: &Identifier<'a>) -> Option<&'a Rule<'a>> {
+  let resolved = unwrap_rule_from_ident(cddl, ident)?;
+  let Rule::Type { rule, .. } = resolved else {
+    return None;
+  };
+  rule
+    .value
+    .type_choices
+    .iter()
+    .any(|choice| matches!(choice.type1.type2, Type2::Array { .. } | Type2::Map { .. }))
+    .then_some(resolved)
 }
 
 #[cfg(any(feature = "json", feature = "cbor"))]
@@ -910,9 +971,7 @@ impl<'a> MapUnwrap<'a> {
     let identity = generic_instantiation_key(&qualified_ident_key(ident), &args);
     match Self::resolve_group(state.cddl, ident, &args)? {
       Some(group) => Ok(Some(Self { identity, group })),
-      None if ident.ident == INLINE_MAP_UNWRAP => {
-        Err("map unwrap argument does not resolve to a map")
-      }
+      None if ident.ident == INLINE_UNWRAP => Err("map unwrap argument does not resolve to a map"),
       None => Ok(None),
     }
   }
@@ -929,7 +988,7 @@ impl<'a> MapUnwrap<'a> {
       limited: None,
     };
     let mut groups = Vec::new();
-    if name.ident == INLINE_MAP_UNWRAP {
+    if name.ident == INLINE_UNWRAP {
       expansion
         .pending
         .extend(args.iter().cloned().map(|arg| (Cow::Owned(arg), 0)));
@@ -1620,9 +1679,9 @@ fn substitute_type2_params<'a>(
           *ident = bound.clone();
           *generic_args = args.clone();
         } else {
-          // Carry a bound inline map without replacing the entry's occurrence
+          // Carry the bound operand without replacing the entry's occurrence
           // or resolving the parameter name in the surrounding global scope.
-          *ident = Identifier::from(INLINE_MAP_UNWRAP);
+          *ident = Identifier::from(INLINE_UNWRAP);
           *generic_args = Some(GenericArgs {
             args: vec![GenericArg {
               arg: Box::new(arg.clone()),
