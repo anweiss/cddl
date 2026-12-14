@@ -36,6 +36,8 @@ python3 scripts/compile_ci_doctor.py
 The script pins the matching setup action and gates detector-specific downloads
 and installation on the generated scan decision. General job setup and the
 verdict and safe-output checks stay in place.
+Dependabot skips standalone `github/gh-aw-actions/setup` updates; change the
+compiler and setup pin together and regenerate the lock.
 
 The compiler preserves the existing cutoff unless `--refresh-stop-time` is
 passed. To renew the one-month window after it expires, explicitly add that
