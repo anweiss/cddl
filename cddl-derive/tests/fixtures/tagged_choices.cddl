@@ -20,3 +20,16 @@ recursive-choice = { next: recursive-ref } / null
 recursive-ref = recursive-target / int
 recursive-target = recursive-choice
 epoch-map = { version: uint, * time => tstr }
+
+nullable = (tdate / null) / int
+instant = time
+named-key = instant / tstr
+d = int
+named-d = "none" / d / tdate
+choice-map = { * named-key => tstr, * d => tstr }
+tuple-map = { * [tdate, uint] => tstr }
+tag-or-any = any / tdate
+tuple-node = { next: pair / null }
+pair = [tuple-node, tstr]
+list-node = { next: list-children }
+list-children = [* list-node]

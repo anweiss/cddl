@@ -26,6 +26,8 @@ pub enum CodegenError {
   ParseError(String),
   /// A Rust type alias cycle cannot be emitted.
   AliasCycle(String),
+  /// A choice can recurse on the same input without consuming a container.
+  NonProgressingChoice(String),
   /// An opt-in configuration has conflicting type names.
   ConfigurationError(String),
   /// Formatting error.
@@ -37,6 +39,9 @@ impl std::fmt::Display for CodegenError {
     match self {
       CodegenError::ParseError(msg) => write!(f, "CDDL parse error: {}", msg),
       CodegenError::AliasCycle(name) => write!(f, "cyclic type alias involving '{}'", name),
+      CodegenError::NonProgressingChoice(name) => {
+        write!(f, "recursive choice '{name}' does not consume input")
+      }
       CodegenError::ConfigurationError(msg) => write!(f, "codegen configuration error: {}", msg),
       CodegenError::FmtError(e) => write!(f, "formatting error: {}", e),
     }
@@ -153,8 +158,10 @@ pub struct RustField {
   pub flatten_object: bool,
   /// Named keys claimed by this choice, including nested choices.
   pub group_keys: Vec<GroupKey>,
-  /// Route this group without passing CBOR tags through Serde's untagged buffer.
+  /// Route this group or typed key without losing CBOR tags in Serde's buffer.
   pub preserve_wire: bool,
+  /// Outer tags and catch-all behavior of a flattened map's key type.
+  pub key_wire_tags: WireTags,
 }
 
 /// Wire key claimed by a flattened group.
@@ -162,6 +169,32 @@ pub struct RustField {
 pub enum GroupKey {
   Text(String),
   Integer(i128),
+}
+
+/// Outer CBOR tags accepted by a type's decoder.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct WireTags {
+  pub tags: BTreeSet<u64>,
+  pub any: bool,
+}
+
+impl WireTags {
+  fn is_plain(&self) -> bool {
+    self.tags.is_empty() && !self.any
+  }
+
+  fn guard(&self, variable: &str, allow_bare: bool) -> String {
+    if self.any {
+      return "true".into();
+    }
+    let patterns = allow_bare
+      .then(|| "None".into())
+      .into_iter()
+      .chain(self.tags.iter().map(|tag| format!("Some({tag})")))
+      .collect::<Vec<_>>()
+      .join(" | ");
+    format!("matches!({variable}, {patterns})")
+  }
 }
 
 /// Wire encoding to apply separately from a generated Rust type's representation.
@@ -178,6 +211,7 @@ impl Encoding {
     match self {
       Self::Tag(tag) => Some(tag.tag),
       Self::ExplicitTag(tag, _) => Some(*tag),
+      Self::Container(base, args) if base == "Option" => args.first()?.as_ref()?.wire_tag(),
       _ => None,
     }
   }
@@ -317,6 +351,9 @@ fn apply_alias_encodings(
   for tag in TAGGED_PRELUDE_TYPES {
     aliases.insert(tag_encoding_name(tag.ident), (tag.inner.into(), Some(*tag)));
   }
+  if opts.fundamental_aliases {
+    aliases.insert("Any".into(), (opts.any_type().into(), None));
+  }
   for name in aliases.keys() {
     if root.is_none() || root == Some(name.as_str()) {
       alias_encoding(name, &aliases, &mut Vec::new())?;
@@ -351,7 +388,7 @@ fn apply_alias_encodings(
           fields: original, ..
         }),
       ) => {
-        apply_field_encodings(name, fields, Some(original), opts, &aliases)?;
+        apply_field_encodings(name, fields, original, opts, &aliases, &choices)?;
       }
       (
         RustTypeDef::Enum { variants, .. },
@@ -364,7 +401,7 @@ fn apply_alias_encodings(
       _ => {}
     }
   }
-  mark_wire_choices(defs, &metadata);
+  mark_wire_choices(defs, &metadata, opts);
   Ok(())
 }
 
@@ -379,36 +416,38 @@ fn apply_variant_encodings(
       continue;
     };
     variant.encoding = alias_encoding(ty, aliases, &mut Vec::new())?.filter(Encoding::has_tag);
-    if choice_wire_tag(variant).is_none() {
-      collect_choice_tags(
-        ty,
-        aliases,
-        choices,
-        &mut BTreeSet::new(),
-        &mut variant.nested_wire_tags,
-      )?;
-    }
+    collect_wire_tags(
+      ty,
+      aliases,
+      choices,
+      &mut BTreeSet::new(),
+      &mut variant.wire_tags,
+    )?;
   }
   Ok(())
 }
 
-fn collect_choice_tags<'a>(
+fn collect_wire_tags<'a>(
   ty: &'a str,
   aliases: &'a AliasMap,
   choices: &BTreeMap<&'a str, &'a [RustEnumVariant]>,
   visited: &mut BTreeSet<&'a str>,
-  tags: &mut BTreeSet<u64>,
+  wire: &mut WireTags,
 ) -> Result<(), CodegenError> {
   if !visited.insert(ty) {
     return Ok(());
   }
   if let Some(tag) = alias_encoding(ty, aliases, &mut Vec::new())?.and_then(|e| e.wire_tag()) {
-    tags.insert(tag);
+    wire.tags.insert(tag);
+  } else if ty.trim_start_matches("::") == "ciborium::Value" {
+    wire.any = true;
   } else if let Some((target, _)) = aliases.get(ty) {
-    collect_choice_tags(target, aliases, choices, visited, tags)?;
+    collect_wire_tags(target, aliases, choices, visited, wire)?;
+  } else if let Some(inner) = transparent_type_inner(ty, "Option") {
+    collect_wire_tags(inner, aliases, choices, visited, wire)?;
   } else if let Some(variants) = choices.get(ty) {
     for inner in variants.iter().filter_map(|v| v.inner_type.as_deref()) {
-      collect_choice_tags(inner, aliases, choices, visited, tags)?;
+      collect_wire_tags(inner, aliases, choices, visited, wire)?;
     }
   }
   Ok(())
@@ -422,7 +461,11 @@ fn def_name(def: &RustTypeDef) -> &str {
   }
 }
 
-fn mark_wire_choices(defs: &mut [RustTypeDef], metadata: &[RustTypeDef]) {
+fn type_tokens(ty: &str) -> impl Iterator<Item = &str> {
+  ty.split(|c: char| !c.is_alphanumeric() && c != '_' && c != ':' && c != '#')
+}
+
+fn mark_wire_choices(defs: &mut [RustTypeDef], metadata: &[RustTypeDef], opts: &CodegenOptions) {
   let mut wire_sensitive = BTreeSet::new();
   let mut dependents: BTreeMap<_, Vec<_>> = BTreeMap::new();
   let mut pending = Vec::new();
@@ -434,7 +477,13 @@ fn mark_wire_choices(defs: &mut [RustTypeDef], metadata: &[RustTypeDef]) {
       pending.push(name);
     }
     for ty in referenced_fundamental_aliases(std::slice::from_ref(def)) {
-      if ty.starts_with("__cddl_encoding::") || ty.starts_with("__CddlExplicitTag") {
+      if ty.starts_with("__cddl_encoding::")
+        || ty.starts_with("__CddlExplicitTag")
+        || ty.trim_start_matches("::") == "ciborium::Value"
+        || (ty == "Any"
+          && opts.fundamental_aliases
+          && opts.any_type().trim_start_matches("::") == "ciborium::Value")
+      {
         if wire_sensitive.insert(name) {
           pending.push(name);
         }
@@ -455,13 +504,21 @@ fn mark_wire_choices(defs: &mut [RustTypeDef], metadata: &[RustTypeDef]) {
       continue;
     }
     match def {
-      RustTypeDef::Struct { fields, .. } => {
-        for field in fields.iter_mut().filter(|field| field.flatten_group) {
-          field.preserve_wire = wire_sensitive.contains(field.rust_type.as_str());
-        }
-      }
+      RustTypeDef::Struct { fields, .. } => mark_wire_fields(fields, &wire_sensitive),
       RustTypeDef::Enum { preserve_wire, .. } => *preserve_wire = true,
       RustTypeDef::TypeAlias { .. } => {}
+    }
+  }
+}
+
+fn mark_wire_fields(fields: &mut [RustField], wire_sensitive: &BTreeSet<&str>) {
+  for field in fields {
+    if field.flatten_group {
+      field.preserve_wire = wire_sensitive.contains(field.rust_type.as_str());
+    } else if field.flatten {
+      field.preserve_wire = generic_args(&field.rust_type)
+        .first()
+        .is_some_and(|key| type_tokens(key).any(|ty| wire_sensitive.contains(ty)));
     }
   }
 }
@@ -469,20 +526,33 @@ fn mark_wire_choices(defs: &mut [RustTypeDef], metadata: &[RustTypeDef]) {
 fn apply_field_encodings(
   name: &str,
   fields: &mut [RustField],
-  metadata_fields: Option<&Vec<RustField>>,
+  metadata_fields: &[RustField],
   opts: &CodegenOptions,
   aliases: &AliasMap,
+  choices: &BTreeMap<&str, &[RustEnumVariant]>,
 ) -> Result<(), CodegenError> {
   for field in fields {
     if field.tag.is_some() || field_substitution(name, field, opts).is_some() {
       continue;
     }
     let encoding_type = metadata_fields
-      .and_then(|fields| fields.iter().find(|f| f.name == field.name))
+      .iter()
+      .find(|f| f.name == field.name)
       .map_or(field.rust_type.as_str(), |f| f.rust_type.as_str());
     match alias_encoding(encoding_type, aliases, &mut Vec::new())? {
       Some(Encoding::Tag(tag)) => field.tag = Some(tag),
       encoding => field.encoding = encoding,
+    }
+    if field.flatten {
+      if let Some(key) = generic_args(encoding_type).first() {
+        collect_wire_tags(
+          key,
+          aliases,
+          choices,
+          &mut BTreeSet::new(),
+          &mut field.key_wire_tags,
+        )?;
+      }
     }
   }
   Ok(())
@@ -568,8 +638,8 @@ pub struct RustEnumVariant {
   pub is_boxed: bool,
   /// CBOR encoding applied to the variant's payload.
   pub encoding: Option<Encoding>,
-  /// Outer tags accepted by a named choice payload's own decoder.
-  pub nested_wire_tags: BTreeSet<u64>,
+  /// Outer tags accepted by the variant, including through named choices.
+  pub wire_tags: WireTags,
 }
 
 impl RustEnumVariant {
@@ -1367,7 +1437,7 @@ fn collect_type_defs(
     }
   }
   defs.extend(groups.helpers);
-  apply_recursive_boxing(&mut defs);
+  apply_recursive_boxing(&mut defs)?;
   Ok(defs)
 }
 
@@ -1425,27 +1495,94 @@ fn definition_references(def: &RustTypeDef) -> Vec<&str> {
   }
 }
 
-fn apply_recursive_boxing(defs: &mut [RustTypeDef]) {
+fn transparent_type_inner<'a>(ty: &'a str, base: &str) -> Option<&'a str> {
+  ty.strip_prefix(base)?.strip_prefix('<')?.strip_suffix('>')
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum RecursionEdge {
+  InlineSize,
+  SameInput,
+}
+
+fn recursive_targets(
+  ty: &str,
+  index_by_name: &BTreeMap<&str, usize>,
+  defs: &[RustTypeDef],
+  kind: RecursionEdge,
+) -> Vec<usize> {
+  let mut pending = vec![ty.to_string()];
+  let mut visited = BTreeSet::new();
+  let mut targets = Vec::new();
+  while let Some(ty) = pending.pop() {
+    let ty = ty.trim();
+    if !visited.insert(ty.to_string()) {
+      continue;
+    }
+    if let Some(&index) = index_by_name.get(ty) {
+      match &defs[index] {
+        RustTypeDef::TypeAlias { target, .. } => pending.push(target.clone()),
+        _ => targets.push(index),
+      }
+    } else if let Some(inner) = transparent_type_inner(ty, "Option").or_else(|| {
+      (kind == RecursionEdge::SameInput)
+        .then(|| transparent_type_inner(ty, "Box"))
+        .flatten()
+    }) {
+      pending.push(inner.into());
+    } else if ty.starts_with("__CddlExplicitTag") {
+      pending.extend(generic_args(ty));
+    } else if kind == RecursionEdge::InlineSize && ty.starts_with('(') && ty.ends_with(')') {
+      pending.extend(split_generic_args(&ty[1..ty.len() - 1]));
+    }
+  }
+  targets
+}
+
+fn reject_nonprogressing_choices(
+  defs: &[RustTypeDef],
+  index_by_name: &BTreeMap<&str, usize>,
+) -> Result<(), CodegenError> {
+  let edges: Vec<Vec<usize>> = defs
+    .iter()
+    .map(|def| match def {
+      RustTypeDef::Enum {
+        group_choice: false,
+        ..
+      } => definition_references(def)
+        .into_iter()
+        .flat_map(|ty| recursive_targets(ty, index_by_name, defs, RecursionEdge::SameInput))
+        .collect(),
+      _ => Vec::new(),
+    })
+    .collect();
+  let scc_ids = compute_scc_ids(&edges);
+  for (index, targets) in edges.iter().enumerate() {
+    if targets.iter().any(|&dst| scc_ids[index] == scc_ids[dst]) {
+      return Err(CodegenError::NonProgressingChoice(
+        def_name(&defs[index]).into(),
+      ));
+    }
+  }
+  Ok(())
+}
+
+fn apply_recursive_boxing(defs: &mut [RustTypeDef]) -> Result<(), CodegenError> {
   let names: Vec<_> = defs.iter().map(|def| def_name(def).to_string()).collect();
   let index_by_name: BTreeMap<_, _> = names
     .iter()
     .enumerate()
     .map(|(idx, name)| (name.as_str(), idx))
     .collect();
-  // Aliases do not add indirection. Resolve them before ordering the edges
-  // so a cycle cannot have its only descending edge on a type alias.
-  let concrete: BTreeMap<_, _> = names
+  reject_nonprogressing_choices(defs, &index_by_name)?;
+  let targets: BTreeMap<_, _> = defs
     .iter()
-    .filter_map(|name| {
-      let mut target = name.as_str();
-      for _ in 0..defs.len() {
-        let &index = index_by_name.get(target)?;
-        match &defs[index] {
-          RustTypeDef::TypeAlias { target: alias, .. } => target = alias,
-          _ => return Some((name.as_str(), index)),
-        }
-      }
-      None
+    .flat_map(definition_references)
+    .map(|ty| {
+      (
+        ty.to_string(),
+        recursive_targets(ty, &index_by_name, defs, RecursionEdge::InlineSize),
+      )
     })
     .collect();
 
@@ -1454,7 +1591,7 @@ fn apply_recursive_boxing(defs: &mut [RustTypeDef]) {
     .map(|def| {
       definition_references(def)
         .into_iter()
-        .filter_map(|target| concrete.get(target).copied())
+        .flat_map(|target| targets[target].iter().copied())
         .collect()
     })
     .collect();
@@ -1462,9 +1599,9 @@ fn apply_recursive_boxing(defs: &mut [RustTypeDef]) {
   let scc_ids = compute_scc_ids(&edges);
   for (src, def) in defs.iter_mut().enumerate() {
     let needs_box = |target: &str| {
-      concrete
-        .get(target)
-        .is_some_and(|&dst| scc_ids[src] == scc_ids[dst] && names[src] >= names[dst])
+      targets[target]
+        .iter()
+        .any(|&dst| scc_ids[src] == scc_ids[dst] && names[src] >= names[dst])
     };
     match def {
       RustTypeDef::Struct { fields, .. } => {
@@ -1480,6 +1617,7 @@ fn apply_recursive_boxing(defs: &mut [RustTypeDef]) {
       RustTypeDef::TypeAlias { .. } => {}
     }
   }
+  Ok(())
 }
 
 fn compute_scc_ids(edges: &[Vec<usize>]) -> Vec<usize> {
@@ -2105,6 +2243,7 @@ fn routed_group_field(
     flatten_object: false,
     group_keys: group_keys.into_iter().collect(),
     preserve_wire: false,
+    key_wire_tags: WireTags::default(),
   }
 }
 
@@ -2221,6 +2360,7 @@ fn group_entry_to_fields(
         flatten_object: false,
         group_keys: Vec::new(),
         preserve_wire: false,
+        key_wire_tags: WireTags::default(),
       }]))
     }
     GroupEntry::InlineGroup { group, occur, .. } => {
@@ -2287,6 +2427,7 @@ fn value_member_key_to_field(
         flatten_object: false,
         group_keys: Vec::new(),
         preserve_wire: false,
+        key_wire_tags: WireTags::default(),
       }));
     }
     None => {
@@ -2307,6 +2448,7 @@ fn value_member_key_to_field(
         flatten_object: false,
         group_keys: Vec::new(),
         preserve_wire: false,
+        key_wire_tags: WireTags::default(),
       }));
     }
     _ => return Ok(None),
@@ -2357,6 +2499,7 @@ fn value_member_key_to_field(
     flatten_object: false,
     group_keys: Vec::new(),
     preserve_wire: false,
+    key_wire_tags: WireTags::default(),
   }))
 }
 
@@ -2679,10 +2822,7 @@ fn referenced_fundamental_aliases(defs: &[RustTypeDef]) -> std::collections::BTr
         .collect(),
     };
     for ty in types {
-      used.extend(
-        ty.split(|c: char| !c.is_alphanumeric() && c != '_' && c != ':' && c != '#')
-          .map(str::to_owned),
-      );
+      used.extend(type_tokens(ty).map(str::to_owned));
     }
   }
   used
@@ -3388,7 +3528,10 @@ fn validate_group_layout(fields: &[RustField]) -> Result<(), CodegenError> {
 }
 
 fn buffers_group_map(fields: &[RustField]) -> bool {
-  numeric_group_map(fields) || fields.iter().any(|field| field.preserve_wire)
+  numeric_group_map(fields)
+    || fields
+      .iter()
+      .any(|field| field.flatten_group && field.preserve_wire)
 }
 
 fn numeric_group_map(fields: &[RustField]) -> bool {
@@ -3529,7 +3672,7 @@ fn render_group_field_deserializer(
   writeln!(output, "#[allow(non_snake_case)]")?;
   writeln!(
     output,
-    "fn {helper}<'de, D: serde::Deserializer<'de>>(d: D) -> Result<{field_type}, D::Error> {{"
+    "fn {helper}<'de, __CddlD: serde::Deserializer<'de>>(d: __CddlD) -> Result<{field_type}, __CddlD::Error> {{"
   )?;
   writeln!(output, "    struct Routed<D>(D);")?;
   writeln!(
@@ -3937,7 +4080,11 @@ fn render_flatten_key_wrapper(
     "        #[derive(serde::Deserialize)]\n        #[serde(transparent)]"
   )?;
   writeln!(output, "        struct __CddlKeyEntry{}(", index)?;
-  writeln!(output, "            #[serde_as(as = \"{}\")]", key_spec)?;
+  writeln!(
+    output,
+    "            #[serde_as(as = \"{}\", no_default)]",
+    key_spec
+  )?;
   writeln!(output, "            {},\n        );", key_type)?;
   Ok(())
 }
@@ -3977,7 +4124,11 @@ fn render_flatten_value_wrapper(
   )?;
   writeln!(output, "        struct __CddlValue{}(", index)?;
   if let Some(spec) = spec {
-    writeln!(output, "            #[serde_as(as = \"{}\")]", spec)?;
+    writeln!(
+      output,
+      "            #[serde_as(as = \"{}\", no_default)]",
+      spec
+    )?;
   }
   if let Some(t) = field.tag.filter(|_| !field.flatten) {
     writeln!(
@@ -3999,31 +4150,20 @@ fn render_flatten_keys(
 ) -> Result<bool, CodegenError> {
   let named = fields.iter().any(|f| !f.flatten && f.integer_key.is_none());
   if named {
-    writeln!(
-      output,
-      "        #[derive(serde::Deserialize)]\n        enum __CddlField {{"
-    )?;
-    for (i, field) in fields
-      .iter()
-      .enumerate()
-      .filter(|(_, f)| !f.flatten && f.integer_key.is_none())
-    {
-      writeln!(
-        output,
-        "            #[serde(rename = {:?})] F{},",
-        field.original_name, i
-      )?;
-    }
-    writeln!(output, "        }}")?;
+    render_named_map_keys(output, fields)?;
   }
   let mut variants = Vec::new();
   for (i, field) in fields.iter().enumerate() {
     if field.integer_key.is_some() {
-      variants.push((format!("Literal{i}"), format!("__CddlLiteralKey{i}"), None));
+      variants.push((
+        format!("Literal{i}"),
+        format!("__CddlLiteralKey{i}"),
+        WireTags::default(),
+      ));
     }
   }
   if named {
-    variants.push(("Field".into(), "__CddlField".into(), None));
+    variants.push(("Field".into(), "__CddlField".into(), WireTags::default()));
   }
   for (i, key) in keys.iter().enumerate() {
     let Some((key_type, key_spec)) = key else {
@@ -4034,7 +4174,11 @@ fn render_flatten_keys(
     } else {
       key_type.clone()
     };
-    variants.push((format!("Entries{i}"), ty, flatten_key_tag(&fields[i])));
+    let mut wire = fields[i].key_wire_tags.clone();
+    wire
+      .tags
+      .extend(flatten_key_encoding(&fields[i]).and_then(Encoding::wire_tag));
+    variants.push((format!("Entries{i}"), ty, wire));
   }
   writeln!(
     output,
@@ -4044,29 +4188,55 @@ fn render_flatten_keys(
     writeln!(output, "            {name}({ty}),")?;
   }
   writeln!(output, "        }}")?;
-  let wire_keys = variants.iter().any(|(_, _, tag)| tag.is_some());
+  let wire_keys = variants.iter().any(|(_, _, wire)| !wire.is_plain())
+    || fields.iter().any(flatten_key_preserves_contents);
   if wire_keys {
     render_wire_keys(output, &variants)?;
   }
   Ok(wire_keys)
 }
 
-fn flatten_key_tag(field: &RustField) -> Option<u64> {
+fn render_named_map_keys(output: &mut String, fields: &[RustField]) -> Result<(), CodegenError> {
+  writeln!(
+    output,
+    "        #[derive(serde::Deserialize)]\n        enum __CddlField {{"
+  )?;
+  for (i, field) in fields
+    .iter()
+    .enumerate()
+    .filter(|(_, f)| !f.flatten && f.integer_key.is_none())
+  {
+    writeln!(
+      output,
+      "            #[serde(rename = {:?})] F{},",
+      field.original_name, i
+    )?;
+  }
+  writeln!(output, "        }}")?;
+  Ok(())
+}
+
+fn flatten_key_preserves_contents(field: &RustField) -> bool {
+  field.flatten
+    && (field.preserve_wire || flatten_key_encoding(field).is_some_and(Encoding::has_tag))
+}
+
+fn flatten_key_encoding(field: &RustField) -> Option<&Encoding> {
   let Encoding::Container(_, args) = field.encoding.as_ref()? else {
     return None;
   };
-  args.first()?.as_ref()?.wire_tag()
+  args.first()?.as_ref()
 }
 
 fn render_wire_keys(
   output: &mut String,
-  variants: &[(String, String, Option<u64>)],
+  variants: &[(String, String, WireTags)],
 ) -> Result<(), CodegenError> {
   output.push_str(
     r#"
         struct __CddlWireKey(__CddlKey);
         impl<'de> serde::Deserialize<'de> for __CddlWireKey {
-            fn deserialize<D: serde::Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
+            fn deserialize<__CddlD: serde::Deserializer<'de>>(d: __CddlD) -> Result<Self, __CddlD::Error> {
                 if d.is_human_readable() {
                     return <__CddlKey as serde::Deserialize>::deserialize(d).map(Self);
                 }
@@ -4074,9 +4244,11 @@ fn render_wire_keys(
                 let tag = match &key { ciborium::Value::Tag(tag, _) => Some(*tag), _ => None };
 "#,
   );
-  for (name, ty, tag) in variants {
-    let pattern = tag.map_or_else(|| "None".into(), |tag| format!("None | Some({tag})"));
-    writeln!(output, "                if matches!(tag, {pattern}) {{ if let Ok(v) = key.deserialized::<{ty}>() {{ return Ok(Self(__CddlKey::{name}(v))); }} }}")?;
+  let mut ordered: Vec<_> = variants.iter().collect();
+  ordered.sort_by_key(|(_, _, wire)| (wire.any, !wire.tags.is_empty()));
+  for (name, ty, wire) in ordered {
+    let guard = wire.guard("tag", true);
+    writeln!(output, "                if {guard} {{ if let Ok(v) = key.deserialized::<{ty}>() {{ return Ok(Self(__CddlKey::{name}(v))); }} }}")?;
   }
   output.push_str(
     r#"
@@ -4299,7 +4471,7 @@ fn unique_enum_variants(variants: &[RustEnumVariant]) -> Vec<RustEnumVariant> {
     let candidates = seen.entry(key).or_default();
     if let Some(&index) = candidates.iter().find(|&&i| {
       unique[i].encoding == variant.encoding
-        && unique[i].nested_wire_tags == variant.nested_wire_tags
+        && unique[i].wire_tags == variant.wire_tags
         && unique[i].is_boxed == variant.is_boxed
     }) {
       append_choice_docs(&mut unique[index].doc, variant.doc.clone());
@@ -4339,7 +4511,10 @@ fn render_enum(
   layout: (bool, bool, &str),
 ) -> Result<(), CodegenError> {
   let (group_choice, preserve_wire, tag_mod) = layout;
-  let preserve_wire = preserve_wire || variants.iter().any(|variant| variant.encoding.is_some());
+  let preserve_wire = preserve_wire
+    || variants
+      .iter()
+      .any(|variant| variant.encoding.is_some() || !variant.wire_tags.is_plain());
   let mut opts = opts.clone();
   opts.other_variant &= !group_choice;
   let opts = &opts;
@@ -4393,7 +4568,8 @@ fn render_cbor_choice_body(
 ) -> Result<(), CodegenError> {
   let has_tagged_branch = variants
     .iter()
-    .any(|variant| choice_wire_tag(variant).is_some() || !variant.nested_wire_tags.is_empty());
+    .any(|variant| choice_wire_tag(variant).is_some() || !variant.wire_tags.is_plain());
+  let allow_bare_tagged = !variants.iter().any(|variant| variant.wire_tags.any);
   writeln!(
     output,
     "        if !d.is_human_readable() {{
@@ -4408,15 +4584,22 @@ fn render_cbor_choice_body(
   for variant in variants.iter().filter(|v| is_string_literal_variant(v)) {
     writeln!(output, "            if matches!(&value, ciborium::Value::Text(s) if s == {:?}) {{ return Ok(Self::{}); }}", variant.rename.as_ref().unwrap(), variant.name)?;
   }
-  let (untagged, tagged): (Vec<_>, Vec<_>) = variants
+  let mut ordered: Vec<_> = variants
     .iter()
     .enumerate()
     .filter(|(_, v)| !is_string_literal_variant(v))
-    .partition(|(_, v)| choice_wire_tag(v).is_none());
+    .collect();
   // For bare CBOR values prefer a schema alternative that does not need a
   // tag. Only use the permissive tagged decoder if none of those match.
-  for (i, variant) in untagged.into_iter().chain(tagged) {
-    let guard = cbor_choice_guard(variant, group_choice, has_tagged_branch);
+  ordered.sort_by_key(|(_, variant)| {
+    (
+      variant.wire_tags.any,
+      choice_wire_tag(variant).is_some(),
+      !variant.wire_tags.is_plain(),
+    )
+  });
+  for (i, variant) in ordered {
+    let guard = cbor_choice_guard(variant, group_choice, has_tagged_branch, allow_bare_tagged);
     if let Some(inner) = variant.payload_type() {
       let ty = if variant.encoding.is_some() {
         format!("__CddlEncoded{i}")
@@ -4449,21 +4632,21 @@ fn cbor_choice_guard(
   variant: &RustEnumVariant,
   group_choice: bool,
   has_tagged_branch: bool,
+  allow_bare_tagged: bool,
 ) -> String {
   if group_choice || variant.inline_payload {
     "matches!(value, ciborium::Value::Map(_))".into()
   } else if let Some(tag) = choice_wire_tag(variant) {
-    format!("wire_tag.is_none() || wire_tag == Some({tag})")
-  } else if !variant.nested_wire_tags.is_empty() {
-    let tags = variant
-      .nested_wire_tags
-      .iter()
-      .map(|tag| format!("Some({tag})"))
-      .collect::<Vec<_>>()
-      .join(" | ");
-    format!("matches!(wire_tag, None | {tags})")
+    if allow_bare_tagged {
+      format!("wire_tag.is_none() || wire_tag == Some({tag})")
+    } else {
+      format!("wire_tag == Some({tag})")
+    }
   } else if has_tagged_branch {
-    "wire_tag.is_none()".into()
+    variant.wire_tags.guard(
+      "wire_tag",
+      allow_bare_tagged || variant.wire_tags.tags.is_empty(),
+    )
   } else {
     "true".into()
   }
@@ -4523,6 +4706,14 @@ fn hashable_payload(inner: &str, aliases: &BTreeMap<String, String>) -> bool {
     inner = target;
   }
   matches!(inner, "i64" | "u64" | "bool" | "String" | "Vec<u8>" | "()")
+    || inner.rsplit_once("::Epoch").is_some_and(|(path, rest)| {
+      let module = path.rsplit("::").next().unwrap_or(path);
+      rest.is_empty()
+        && (module == TAG_HELPER_MOD
+          || module
+            .strip_prefix(TAG_HELPER_MOD)
+            .is_some_and(|suffix| suffix.starts_with('_')))
+    })
 }
 
 /// Keep literal unit variants on the public enum, but decode them through a
@@ -4674,7 +4865,7 @@ fn render_mixed_enum_deserialize(
   writeln!(output, "impl<'de> serde::Deserialize<'de> for {} {{", name)?;
   writeln!(
     output,
-    "    fn deserialize<D: serde::Deserializer<'de>>(d: D) -> Result<Self, D::Error> {{"
+    "    fn deserialize<__CddlD: serde::Deserializer<'de>>(d: __CddlD) -> Result<Self, __CddlD::Error> {{"
   )?;
   if let Some((tag_mod, group_choice)) = wire {
     render_choice_encoding_wrappers(output, variants, tag_mod)?;
@@ -4742,7 +4933,7 @@ fn render_choice_encoding_wrappers(
       )?,
       other => writeln!(
         output,
-        "            #[serde_as(as = {:?})]",
+        "            #[serde_as(as = {:?}, no_default)]",
         other.spec(tag_mod)
       )?,
     }

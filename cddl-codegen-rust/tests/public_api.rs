@@ -413,3 +413,14 @@ fn nonliteral_tag_choices_report_unsupported_constraints() {
     "{error}"
   );
 }
+
+#[test]
+fn recursive_choices_must_consume_input_before_reentering_a_choice() {
+  let source = "choice = (reference / null) / tstr\nreference = choice";
+  assert!(matches!(
+    generate_rust_code(source),
+    Err(CodegenError::NonProgressingChoice(name)) if name == "Choice"
+  ));
+  let productive = "choice = { next: reference } / tstr\nreference = choice";
+  assert!(generate_rust_code(productive).is_ok());
+}

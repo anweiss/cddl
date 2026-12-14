@@ -145,11 +145,15 @@ String literals in mixed choices serialize as strings and take precedence over
 typed alternatives on untagged strings. CBOR tags in type or group choices
 are retained when testing branches; an explicitly tagged value selects an
 alternative by its tag rather than being mistaken for a bare string or
-number. Anonymous map choices have generated struct payloads, including
+number. When `any_type` is `ciborium::Value`, `any` also preserves tags that
+don't match a more specific alternative. Recursive choices must consume a
+container before recurring; same-input cycles are rejected during generation.
+Anonymous map choices have generated struct payloads, including
 their field encodings. Quoted text keys using `=>` become named
 fields; typed keys become flattened `entries` maps. Such structs decode through
 a generated map visitor that reads each value in place, so tagged values are
-kept and entries are routed to the first named field or key type that matches.
+kept and entries are routed by key type. CBOR tags are preserved both on keys
+themselves and inside composite keys.
 Integer literal keys become fixed fields (`? 1 => int` becomes `n1: Option<i64>`);
 their CBOR serialization preserves integer keys and the value's encoding.
 Rust field-name collisions receive suffixes without renaming named wire keys;
@@ -158,7 +162,7 @@ Generated numeric-map helpers use private generic parameter names so schema
 types such as `S`, `D` and `A` retain their meaning.
 JSON object keys are strings, so integer-keyed wildcard entries round-trip
 through CBOR only. Choice enums with only built-in integer, boolean, string,
-byte-string or null payloads (including literal-only enums) derive `PartialEq`,
+byte-string, epoch or null payloads (including literal-only enums) derive `PartialEq`,
 `Eq` and `Hash`, so they can be used as wildcard map keys. Generated aliases,
 including scoped fundamental aliases, are resolved before selecting these derives.
 They are not added for floats, arbitrary values, structs or opaque custom types.

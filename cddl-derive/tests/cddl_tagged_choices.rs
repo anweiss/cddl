@@ -12,6 +12,9 @@ struct ScopedT;
 #[cddl(path = "tests/fixtures/tagged_choices.cddl", rule = "nested")]
 struct ScopedNested;
 
+#[cddl(path = "tests/fixtures/tagged_choices.cddl", rule = "named-key")]
+struct ScopedKey;
+
 const DATE: &str = "2020-02-11T09:30:00Z";
 
 fn date() -> Value {
@@ -108,6 +111,79 @@ fn nested_choices_receive_their_own_tags_through_aliases() {
   assert!(matches!(round_trip::<Nested>(&epoch), Nested::Time(_)));
   let unrelated = Value::Tag(42, Box::new(Value::Text("plain".into())));
   assert!(ciborium::from_reader::<Nested, _>(to_cbor(&unrelated).as_slice()).is_err());
+  let bare = Value::Text(DATE.into());
+  assert!(matches!(round_trip::<Nested>(&bare), Nested::Tstr(v) if v == DATE));
+  assert!(matches!(
+    round_trip::<ScopedNested>(&bare),
+    ScopedNested::Tstr(v) if v == DATE
+  ));
+}
+
+#[test]
+fn nullable_alternative_retains_the_outer_tag() {
+  round_trip::<Nullable>(&date());
+  round_trip::<Nullable>(&Value::Null);
+  round_trip::<Nullable>(&Value::Integer(3u8.into()));
+}
+
+#[test]
+fn configured_any_preserves_unmatched_tags_without_stealing_known_tags() {
+  #[cddl(
+    path = "tests/fixtures/tagged_choices.cddl",
+    rule = "tag-or-any",
+    any_type = "ciborium::Value",
+    fundamental_aliases = true
+  )]
+  struct WithAny;
+
+  assert!(matches!(round_trip::<WithAny>(&date()), WithAny::Tdate(v) if v == DATE));
+  let unknown = Value::Tag(42, Box::new(Value::Bool(true)));
+  round_trip::<WithAny>(&unknown);
+  round_trip::<WithAny>(&Value::Text(DATE.into()));
+}
+
+#[test]
+fn named_choice_and_tuple_keys_keep_their_tags() {
+  let epoch = Value::Tag(1, Box::new(Value::Integer(27u8.into())));
+  let named = Value::Map(vec![(epoch.clone(), Value::Text("time".into()))]);
+  let map: ChoiceMap = round_trip(&named);
+  assert_eq!(
+    map.entries.get(&NamedKey::Instant(27_i64.into())).unwrap(),
+    "time"
+  );
+  assert_eq!(
+    std::collections::HashSet::from([round_trip::<ScopedKey>(&epoch)]).len(),
+    1
+  );
+  let integer = Value::Map(vec![(
+    Value::Integer(3u8.into()),
+    Value::Text("int".into()),
+  )]);
+  round_trip::<ChoiceMap>(&integer);
+  assert!(matches!(
+    round_trip::<NamedD>(&Value::Integer(3u8.into())),
+    NamedD::D(3)
+  ));
+  let tuple_key = Value::Array(vec![date(), Value::Integer(2u8.into())]);
+  let tuple = Value::Map(vec![(tuple_key, Value::Text("tuple".into()))]);
+  round_trip::<TupleMap>(&tuple);
+}
+
+#[test]
+fn recursive_tuples_are_boxed_but_recursive_vectors_are_not() {
+  let leaf = TupleNode {
+    next: Box::new(None),
+  };
+  let parent = TupleNode {
+    next: Box::new(Some((leaf, "edge".into()))),
+  };
+  let wire: Value = ciborium::from_reader(to_cbor(&parent).as_slice()).unwrap();
+  round_trip::<TupleNode>(&wire);
+  let list = ListNode {
+    next: vec![ListNode { next: Vec::new() }],
+  };
+  let wire: Value = ciborium::from_reader(to_cbor(&list).as_slice()).unwrap();
+  round_trip::<ListNode>(&wire);
 }
 
 #[test]
