@@ -75,7 +75,7 @@ test('overridden consumers retain their minimatch matching APIs', () => {
   ]) {
     const consumerRequire = createRequire(require.resolve(name));
     const { minimatch, Minimatch } = consumerRequire('minimatch');
-    assert.equal(consumerRequire('minimatch/package.json').version, '11.0.3');
+    assert.equal(consumerRequire('minimatch/package.json').version, '11.0.11');
     assert.equal(minimatch('nested/example.cddl', '**/*.{cddl,json}'), true);
     assert.equal(minimatch('.hidden/example.cddl', '**/*.cddl', { dot: true }), true);
     assert.equal(new Minimatch('**/*.cddl').match('nested', true), true);
