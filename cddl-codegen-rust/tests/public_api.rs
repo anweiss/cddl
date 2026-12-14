@@ -319,6 +319,12 @@ fn group_substitutions_skip_expansion_and_preserve_optional_references() {
     let error = generate_rust_code_with_options(&source, &options).unwrap_err();
     assert!(error.to_string().contains("not supported"), "{error}");
   }
+  let source = "common = (d: tstr)\nitem = { common, (when: tdate // start: tdate) }";
+  let error = generate_rust_code_with_options(source, &options).unwrap_err();
+  assert!(
+    error.to_string().contains("wire-preserving group choices"),
+    "{error}"
+  );
 }
 
 #[test]
@@ -397,4 +403,13 @@ fn explicit_cbor_tags_have_encoding_adapters() {
     generate_rust_code_with_options("buuid = #6.37(bstr)\nrecord = { id: buuid }", &options)
       .unwrap();
   assert!(!output.contains("Tagged<37"));
+}
+
+#[test]
+fn nonliteral_tag_choices_report_unsupported_constraints() {
+  let error = generate_rust_code("t = #6.<uint>(bstr) / tstr").unwrap_err();
+  assert!(
+    error.to_string().contains("non-literal tag constraints"),
+    "{error}"
+  );
 }

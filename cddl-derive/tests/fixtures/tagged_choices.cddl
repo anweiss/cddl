@@ -12,3 +12,11 @@ date-alias = tdate
 mixed = "never" / date-alias / uri
 explicit-choice = #6.37(bstr) / tstr
 text-or-tagged = tdate / tstr
+
+inner = tdate / uri
+inner-alias = inner
+nested = inner-alias / time / tstr
+recursive-choice = { next: recursive-ref } / null
+recursive-ref = recursive-target / int
+recursive-target = recursive-choice
+epoch-map = { version: uint, * time => tstr }

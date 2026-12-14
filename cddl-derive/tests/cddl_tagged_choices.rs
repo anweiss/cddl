@@ -9,6 +9,9 @@ struct ScopedItem;
 #[cddl(path = "tests/fixtures/tagged_choices.cddl", rule = "t")]
 struct ScopedT;
 
+#[cddl(path = "tests/fixtures/tagged_choices.cddl", rule = "nested")]
+struct ScopedNested;
+
 const DATE: &str = "2020-02-11T09:30:00Z";
 
 fn date() -> Value {
@@ -87,4 +90,71 @@ fn literal_and_tagged_alternatives_do_not_steal_each_others_wire_values() {
     TextOrTagged::Tstr(v) if v == DATE
   ));
   assert!(matches!(round_trip::<TextOrTagged>(&date()), TextOrTagged::Tdate(v) if v == DATE));
+}
+
+#[test]
+fn nested_choices_receive_their_own_tags_through_aliases() {
+  for wire in [
+    date(),
+    Value::Tag(32, Box::new(Value::Text("https://example.com".into()))),
+  ] {
+    assert!(matches!(round_trip::<Nested>(&wire), Nested::InnerAlias(_)));
+    assert!(matches!(
+      round_trip::<ScopedNested>(&wire),
+      ScopedNested::InnerAlias(_)
+    ));
+  }
+  let epoch = Value::Tag(1, Box::new(Value::Float(1.25)));
+  assert!(matches!(round_trip::<Nested>(&epoch), Nested::Time(_)));
+  let unrelated = Value::Tag(42, Box::new(Value::Text("plain".into())));
+  assert!(ciborium::from_reader::<Nested, _>(to_cbor(&unrelated).as_slice()).is_err());
+}
+
+#[test]
+fn recursive_map_choice_round_trips() {
+  for leaf in [Value::Null, Value::Integer(3u8.into())] {
+    let wire = Value::Map(vec![(
+      Value::Text("next".into()),
+      Value::Map(vec![(Value::Text("next".into()), leaf)]),
+    )]);
+    assert!(matches!(
+      round_trip::<RecursiveChoice>(&wire),
+      RecursiveChoice::Next(_)
+    ));
+  }
+}
+
+#[test]
+fn typed_time_keys_keep_numeric_kinds_and_tags() {
+  let mut wire = vec![
+    (Value::Text("version".into()), Value::Integer(1u8.into())),
+    (
+      Value::Tag(1, Box::new(Value::Integer(1u8.into()))),
+      Value::Text("exact".into()),
+    ),
+    (
+      Value::Tag(1, Box::new(Value::Float(1.25))),
+      Value::Text("fractional".into()),
+    ),
+    (
+      Value::Tag(1, Box::new(Value::Float(1.0))),
+      Value::Text("float".into()),
+    ),
+  ];
+  let value: EpochMap =
+    ciborium::from_reader(to_cbor(&Value::Map(wire.clone())).as_slice()).unwrap();
+  assert_eq!(value.entries.get(&1_i64.into()).unwrap(), "exact");
+  assert_eq!(value.entries.get(&1.0_f64.into()).unwrap(), "float");
+  assert_eq!(value.entries.get(&1.25_f64.into()).unwrap(), "fractional");
+  let Value::Map(mut actual) = ciborium::from_reader(to_cbor(&value).as_slice()).unwrap() else {
+    panic!("expected a map");
+  };
+  for (key, value) in wire.drain(..) {
+    let index = actual
+      .iter()
+      .position(|(actual_key, _)| actual_key == &key)
+      .unwrap();
+    assert_eq!(actual.swap_remove(index).1, value);
+  }
+  assert!(actual.is_empty());
 }

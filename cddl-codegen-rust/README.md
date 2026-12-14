@@ -131,6 +131,8 @@ requires undefined, use a lower-level CBOR encoder that writes simple value 23
 `Float(f64)`) so fractional timestamps and integer wire values both survive a
 round trip. Use `.into()` on an existing `i64` or `f64` to initialize a field.
 Generated fields write CBOR tag 1; JSON keeps the numeric value.
+For map keys, non-negative `Int` and `Uint` values compare equal. Floats
+compare by their binary representation and remain distinct from integers.
 
 Equivalent generated choice variants are emitted once, in first-occurrence
 order, with documentation from every occurrence. Constraints such as `.regexp`
@@ -189,13 +191,14 @@ Recursive group inclusions return an error instead of expanding indefinitely.
 Flattened choices and optional multi-field helpers may include integer literal
 keys, which stay distinct from same-spelling text keys. Use CBOR for those
 keys: JSON cannot encode a numeric object key. Combining flattened groups with
-typed map entries, or substituted groups with integer literal keys, still
-returns a configuration error. Substituted groups within choice alternatives
-are also unsupported.
+typed map entries returns a configuration error. Substituted groups cannot be
+combined with integer literal keys or wire-preserving group choices and cannot
+appear inside choice alternatives.
 
 Explicit literal CBOR tags, such as `#6.37(bstr)`, are preserved on struct fields,
 including through aliases and containers. The Rust field retains its inner type;
 generated `serde_with` adapters apply the tag and inner byte-string encoding.
 JSON retains the untagged inner value, and CBOR decoding also accepts untagged
 input. A bare Rust type alias cannot apply an encoding when serialized outside a
-generated field. Non-literal tag constraints are not enforced by code generation.
+generated field. Non-literal tag constraints are not enforced by code
+generation and are rejected in type choices.
