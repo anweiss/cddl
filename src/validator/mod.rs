@@ -3016,21 +3016,19 @@ impl<E> ArraySeqCtx<'_, E> {
 /// Regex needs to be formatted in a certain way so it can be parsed. See
 /// <https://github.com/anweiss/cddl/issues/67>
 pub fn format_regex(input: &str) -> Option<String> {
-  let mut formatted_regex = String::from(input);
-  let mut unescape = Vec::new();
-  for (idx, c) in formatted_regex.char_indices() {
+  let mut formatted_regex = String::with_capacity(input.len());
+  let mut chars = input.chars();
+  while let Some(c) = chars.next() {
     if c == '\\' {
-      if let Some(c) = formatted_regex.chars().nth(idx + 1) {
-        if !regex_syntax::is_meta_character(c) && c != 'd' {
-          unescape.push(format!("\\{}", c));
+      if let Some(escaped) = chars.next() {
+        if regex_syntax::is_meta_character(escaped) || "dDsSwWpPnrtfavxuUAbBz".contains(escaped) {
+          formatted_regex.push('\\');
         }
+        formatted_regex.push(escaped);
+        continue;
       }
     }
-  }
-
-  for replace in unescape.iter() {
-    formatted_regex =
-      formatted_regex.replace(replace, &replace.chars().nth(1).unwrap().to_string());
+    formatted_regex.push(c);
   }
 
   for find in ["?=", "?!", "?<=", "?<!"].iter() {
