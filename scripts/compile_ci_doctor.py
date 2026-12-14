@@ -19,16 +19,22 @@ SCAN_NEEDED = "        if: steps.detection_guard.outputs.run_detection == 'true'
 
 
 def guard_setup(workflow):
-    before, _, remaining = workflow.partition("\n  detection:\n")
-    detection, separator, after = remaining.partition("\n  safe_outputs:\n")
-    if not separator:
-        raise ValueError("Expected detection and safe_outputs jobs")
+    before, separator, remaining = workflow.partition("\n  detection:\n")
+    next_job = re.search(r"^  [A-Za-z_][\w-]*:", remaining, re.MULTILINE)
+    if not separator or not next_job:
+        raise ValueError("Expected a bounded detection job")
+    detection, after = remaining[: next_job.start()], remaining[next_job.start() :]
 
     steps = re.split(r"(?=^      - name: )", detection, flags=re.MULTILINE)
     names = [step.partition("\n")[0].removeprefix("      - name: ") for step in steps]
     guard = "Check if detection needed"
     if any(names.count(name) != 1 for name in (*SETUP_STEPS, guard)):
         raise ValueError("Unexpected gh-aw detector setup steps")
+    guard_index = names.index(guard)
+    if not re.search(r"^        id: detection_guard$", steps[guard_index], re.MULTILINE):
+        raise ValueError("Expected the detection_guard step ID")
+    if any(names.index(name) <= guard_index for name in SETUP_STEPS[1:]):
+        raise ValueError("Expected detector setup after the detection guard")
     for name in SETUP_STEPS:
         index = names.index(name)
         heading, _, body = steps[index].partition("\n")
@@ -38,11 +44,10 @@ def guard_setup(workflow):
 
     # gh-aw pulls the detector images before it knows whether a scan is needed.
     download = names.index(SETUP_STEPS[0])
-    guard_index = names.index(guard)
     if download + 1 != guard_index:
         raise ValueError("Expected the detection guard immediately after the image pull")
     steps[download], steps[guard_index] = steps[guard_index], steps[download]
-    return before + "\n  detection:\n" + "".join(steps) + separator + after
+    return before + separator + "".join(steps) + after
 
 
 def main():
