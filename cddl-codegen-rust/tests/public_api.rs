@@ -68,6 +68,21 @@ fn callers_can_inspect_and_edit_lowered_types_before_rendering() {
 }
 
 #[test]
+fn equivalent_alternates_keep_all_docs_on_their_shared_variant() {
+  let source = "; Doc for a.\nu = tstr .regexp \"a\"\n; Doc for b.\nu /= tstr .regexp \"b\"";
+  let options = CodegenOptions::default();
+  let ast = cddl_from_str(source, false).unwrap();
+  for source in [source, ""] {
+    let output = generate_rust_code_from_ast(&ast, source, &options).unwrap();
+    assert!(
+      output.contains("    /// Doc for a.\n    ///\n    /// Doc for b.\n    Tstr(String),"),
+      "{output}"
+    );
+    assert_eq!(output.matches("Tstr(String)").count(), 1);
+  }
+}
+
+#[test]
 fn applies_public_options() {
   let mut options = CodegenOptions::default();
   options.non_exhaustive = true;

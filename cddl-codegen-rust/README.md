@@ -119,10 +119,12 @@ not enforce all CDDL constraints or validate that custom Rust type strings
 compile. Use the `cddl` validators for data validation and compile the generated
 code in its consumer.
 
-Equivalent generated choice variants are emitted once, keeping the first
-occurrence and its documentation. Constraints such as `.regexp` and `.size`
-do not create distinct Rust representations. Distinct payload types and string
-literals are retained; colliding Rust variant names receive numeric suffixes.
+Equivalent generated choice variants are emitted once, in first-occurrence
+order, with documentation from every occurrence. Constraints such as `.regexp`
+and `.size` do not create distinct Rust representations; decoding cannot
+distinguish such alternatives without also validating their constraints.
+Distinct payload types and string literals are retained; colliding Rust variant
+names receive numeric suffixes.
 
 String literals in mixed choices serialize as strings and take precedence over
 typed alternatives when decoding. Quoted text keys using `=>` become named

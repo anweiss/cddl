@@ -1148,7 +1148,7 @@ fn collect_type_defs(
   // Group type rules by their generated Rust name in a single pass so that
   // socket/plug alternates (e.g. `$foo /= int` and `$foo /= tstr`) can be
   // merged into a single enum instead of producing duplicate definitions.
-  let mut type_rule_alternates: std::collections::HashMap<String, Vec<&TypeRule<'_>>> =
+  let mut type_rule_alternates: std::collections::HashMap<String, Vec<&Rule<'_>>> =
     std::collections::HashMap::new();
   for rule in &cddl.rules {
     if let Rule::Type {
@@ -1158,7 +1158,7 @@ fn collect_type_defs(
       type_rule_alternates
         .entry(to_pascal_case(type_rule.name.ident))
         .or_default()
-        .push(type_rule);
+        .push(rule);
     }
   }
 
@@ -1230,15 +1230,26 @@ fn rule_is_substituted(rule: &Rule<'_>, substitutions: &BTreeMap<String, String>
 /// single enum definition.
 fn merge_type_rules_to_enum(
   name: &str,
-  rules: &[&TypeRule<'_>],
+  rules: &[&Rule<'_>],
   comments: &CommentMap,
   doc: Vec<String>,
   opts: &CodegenOptions,
 ) -> Result<RustTypeDef, CodegenError> {
   let mut variants = Vec::new();
   for rule in rules {
-    for tc in &rule.value.type_choices {
-      variants.push(type_choice_to_variant(tc, comments, opts)?);
+    if let Rule::Type {
+      rule: alternate, ..
+    } = rule
+    {
+      for (index, tc) in alternate.value.type_choices.iter().enumerate() {
+        let mut variant = type_choice_to_variant(tc, comments, opts)?;
+        if index == 0 {
+          let mut alternate_doc = ast_or_map_rule_doc(rule, alternate.name.span.2, comments);
+          append_choice_docs(&mut alternate_doc, variant.doc);
+          variant.doc = alternate_doc;
+        }
+        variants.push(variant);
+      }
     }
   }
   Ok(RustTypeDef::Enum {
@@ -1478,7 +1489,14 @@ fn type_choice_to_variant(
   opts: &CodegenOptions,
 ) -> Result<RustEnumVariant, CodegenError> {
   let type1 = &tc.type1;
-  let doc = comments.docs_for(type1.span.2);
+  let mut doc = Vec::new();
+  for attached in [&tc.comments_before_type, &tc.comments_after_type]
+    .into_iter()
+    .flatten()
+  {
+    doc.extend(clean_comment_lines(&attached.0));
+  }
+  append_choice_docs(&mut doc, comments.docs_for(type1.span.2));
   match &type1.type2 {
     Type2::Typename { ident, .. } => {
       let ident_str = ident.ident;
@@ -3628,13 +3646,27 @@ fn render_type_alias(
   Ok(())
 }
 
+fn append_choice_docs(doc: &mut Vec<String>, extra: Vec<String>) {
+  if !extra.is_empty() && !doc.windows(extra.len()).any(|block| block == extra) {
+    if !doc.is_empty() {
+      doc.push(String::new());
+    }
+    doc.extend(extra);
+  }
+}
+
 fn unique_enum_variants(variants: &[RustEnumVariant]) -> Vec<RustEnumVariant> {
-  let mut seen = BTreeSet::new();
-  let mut unique: Vec<_> = variants
-    .iter()
-    .filter(|v| seen.insert((v.name.clone(), v.inner_type.clone(), v.rename.clone())))
-    .cloned()
-    .collect();
+  let mut seen: BTreeMap<_, usize> = BTreeMap::new();
+  let mut unique: Vec<RustEnumVariant> = Vec::new();
+  for variant in variants {
+    let key = (&variant.name, &variant.inner_type, &variant.rename);
+    if let Some(&index) = seen.get(&key) {
+      append_choice_docs(&mut unique[index].doc, variant.doc.clone());
+    } else {
+      seen.insert(key, unique.len());
+      unique.push(variant.clone());
+    }
+  }
   let mut reserved: BTreeSet<_> = unique.iter().map(|v| v.name.clone()).collect();
   let mut used = BTreeSet::new();
   for variant in &mut unique {
@@ -4197,7 +4229,7 @@ mod tests {
   }
 
   #[test]
-  fn deduplication_ignores_docs_but_preserves_distinct_payloads() {
+  fn deduplication_merges_docs_and_preserves_distinct_payloads() {
     let first = RustEnumVariant {
       name: "Value".into(),
       inner_type: Some("String".into()),
@@ -4210,7 +4242,11 @@ mod tests {
     distinct.inner_type = Some("u64".into());
     let unique = unique_enum_variants(&[first.clone(), distinct, duplicate]);
     assert_eq!(unique.len(), 2);
-    assert_eq!(unique[0], first);
+    assert_eq!(unique[0].name, first.name);
+    assert_eq!(
+      unique[0].doc,
+      ["First alternative", "", "Second alternative"]
+    );
     assert_eq!(unique[1].name, "Value2");
     assert_eq!(unique[1].inner_type.as_deref(), Some("u64"));
   }
