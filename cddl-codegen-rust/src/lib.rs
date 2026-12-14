@@ -3368,13 +3368,22 @@ fn render_struct(
       tag_mod,
       deny_unknown_fields,
     )?;
-    if !numeric_group_map(fields) {
-      for field in fields.iter().filter(|field| field.flatten_group) {
-        render_group_field_deserializer(output, name, field)?;
-      }
-    }
+    render_buffered_text_group_deserializers(output, name, fields)?;
   } else if custom_de {
     render_flatten_deserialize(output, name, fields, &field_specs, tag_mod)?;
+  }
+  Ok(())
+}
+
+fn render_buffered_text_group_deserializers(
+  output: &mut String,
+  name: &str,
+  fields: &[RustField],
+) -> Result<(), CodegenError> {
+  if !numeric_group_map(fields) {
+    for field in fields.iter().filter(|field| field.flatten_group) {
+      render_group_field_deserializer(output, name, field)?;
+    }
   }
   Ok(())
 }
@@ -3509,6 +3518,16 @@ fn render_buffered_group_deserialize(
   }
   render_buffered_group_routes(output, fields, deny_unknown_fields, !numeric)?;
   writeln!(output, "        Ok(Self {{")?;
+  render_buffered_group_field_init(output, fields, numeric)?;
+  writeln!(output, "        }})\n    }}\n}}")?;
+  Ok(())
+}
+
+fn render_buffered_group_field_init(
+  output: &mut String,
+  fields: &[RustField],
+  numeric: bool,
+) -> Result<(), CodegenError> {
   for (i, field) in fields.iter().enumerate() {
     if field.flatten_group {
       let value =
@@ -3529,7 +3548,6 @@ fn render_buffered_group_deserialize(
       render_flatten_field_init(output, i, field)?;
     }
   }
-  writeln!(output, "        }})\n    }}\n}}")?;
   Ok(())
 }
 
@@ -4488,6 +4506,16 @@ fn render_mixed_enum_deserialize(
     render_choice_encoding_wrappers(output, variants, tag_mod)?;
     render_cbor_choice_body(output, variants, group_choice)?;
   }
+  render_mixed_choice_proxy(output, variants)?;
+  render_mixed_enum_decode_arms(output, variants)?;
+  writeln!(output, "        }})\n    }}\n}}")?;
+  Ok(())
+}
+
+fn render_mixed_choice_proxy(
+  output: &mut String,
+  variants: &[RustEnumVariant],
+) -> Result<(), CodegenError> {
   let has_literals = variants.iter().any(is_string_literal_variant);
   if has_literals {
     render_mixed_literal_helper(output, variants)?;
@@ -4513,8 +4541,6 @@ fn render_mixed_enum_deserialize(
     output,
     "        }}\n        Ok(match <__CddlChoice as serde::Deserialize>::deserialize(d)? {{"
   )?;
-  render_mixed_enum_decode_arms(output, variants)?;
-  writeln!(output, "        }})\n    }}\n}}")?;
   Ok(())
 }
 
