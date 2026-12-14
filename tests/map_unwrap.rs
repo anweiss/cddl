@@ -73,3 +73,22 @@ fn unwrap_occurrence_and_generic_bindings_are_local_to_the_group() {
     false,
   );
 }
+
+#[test]
+fn optional_cbor_map_group_tries_each_integer_key_alternative() {
+  use ciborium::value::Value;
+
+  let schema = "h = { ? 1 => int, ? (5 => bstr // 6 => bstr) }";
+  for key in [5, 6, 7] {
+    let value = Value::Map(vec![(Value::Integer(key.into()), Value::Bytes(vec![42]))]);
+    let mut cbor = Vec::new();
+    ciborium::into_writer(&value, &mut cbor).unwrap();
+    let result = cddl::validate_cbor_from_slice(
+      schema,
+      &cbor,
+      #[cfg(feature = "additional-controls")]
+      None,
+    );
+    assert_eq!(result.is_ok(), key != 7, "{key}: {result:?}");
+  }
+}

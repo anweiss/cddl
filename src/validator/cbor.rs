@@ -2116,7 +2116,7 @@ impl<'a> CBORValidator<'a> {
     Ok(true)
   }
 
-  fn visit_unwrapped_map_group<T: std::fmt::Debug + 'static>(
+  fn visit_map_group_with_occurrence<T: std::fmt::Debug + 'static>(
     &mut self,
     occur: Option<&Occurrence<'a>>,
     group: &Group<'a>,
@@ -2160,7 +2160,7 @@ impl<'a> CBORValidator<'a> {
         let scope = target
           .enter(&mut self.state)
           .map_err(|reason| Error::from_validator(self, reason.to_string()))?;
-        let result = self.visit_unwrapped_map_group(ge.occur.as_ref(), target.group);
+        let result = self.visit_map_group_with_occurrence(ge.occur.as_ref(), target.group);
         scope.restore(&mut self.state);
         return result;
       }
@@ -5439,19 +5439,7 @@ where
     if !may_be_absent || !matches!(self.cbor, Value::Map(_)) {
       return walk_inline_group_entry(self, occur, g);
     }
-    // A failed group that may occur zero times takes its zero-width path:
-    // restore the complete pre-group state so its errors, claims and
-    // occurrence indicator do not leak into later members. The group's own
-    // occurrence is consumed by the group, so restore the prior one after a
-    // success as well.
-    let checkpoint = self.clone();
-    walk_inline_group_entry(self, occur, g)?;
-    if self.errors.len() > checkpoint.errors.len() {
-      *self = checkpoint;
-    } else {
-      self.state.occurrence = checkpoint.state.occurrence;
-    }
-    Ok(())
+    self.visit_map_group_with_occurrence(occur, g)
   }
 
   fn visit_memberkey(&mut self, mk: &MemberKey<'a>) -> visitor::Result<Error<T>> {
