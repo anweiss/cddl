@@ -25,7 +25,9 @@
 #![cfg(all(feature = "cbor", feature = "json"))]
 #![cfg(not(target_arch = "wasm32"))]
 
-use cddl::{cddl_from_str, validate_cbor_from_slice, validate_json_from_str};
+use cddl::cddl_from_str;
+#[cfg(not(feature = "lsp"))]
+use cddl::{validate_cbor_from_slice, validate_json_from_str};
 
 #[test]
 fn base_group_definition_cannot_follow_an_incremental_group_definition() {
@@ -148,7 +150,8 @@ fn duplicate_rule_errors_carry_the_offending_rule_position() {
     );
     assert_eq!(position.line, 3);
     assert_eq!(position.column, 3);
-    assert_eq!(position.range, (15, 24));
+    assert_eq!(position.range, (15, 23));
+    assert_eq!(&schema[position.range.0..position.range.1], "a = tstr");
     assert_eq!(position.index, 15);
   } else {
     panic!("unexpected parser error for {:?}: {}", schema, error);
@@ -172,6 +175,7 @@ fn incremental_definitions_after_a_plain_base_stay_valid() {
 }
 
 #[test]
+#[cfg(not(feature = "lsp"))]
 fn incremental_group_chain_stays_valid_at_root_and_through_alias() {
   // Accepting controls: a pure `//=` chain is the well-formed way to build
   // a named group choice, whether or not a plain base rule ever existed.

@@ -1,5 +1,6 @@
 #![cfg(feature = "std")]
 #![cfg(feature = "cbor")]
+#![cfg(not(feature = "lsp"))]
 #![cfg(not(target_arch = "wasm32"))]
 
 // Range endpoint semantics per RFC 8610 Section 2.2.2.1: ".." includes both

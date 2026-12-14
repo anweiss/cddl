@@ -736,6 +736,33 @@ impl<'a> CBORValidator<'a> {
     })
   }
 
+  fn visit_planned_group_reference<T: std::fmt::Debug + 'static>(
+    &mut self,
+    entry: &TypeGroupnameEntry<'a>,
+    alternates: &[&GroupEntry<'a>],
+  ) -> std::result::Result<bool, Error<T>>
+  where
+    cbor::Error<T>: From<cbor::Error<std::io::Error>>,
+  {
+    if self.map_unwrap_choices.is_none() {
+      return Ok(false);
+    }
+    if rule_from_ident(self.state.cddl, &entry.name).is_some() {
+      // The rule visitor records the incremental choices together with the base.
+      walk_type_groupname_entry(self, entry)?;
+      self.state.type_group_name_entry = None;
+      return Ok(true);
+    }
+    let Some(index) = self.planned_map_choice(alternates.len()) else {
+      return Ok(false);
+    };
+    let alternate = alternates.get(index).ok_or_else(|| {
+      Error::from_validator(self, "invalid named map group-choice replay index".into())
+    })?;
+    self.visit_group_entry(alternate)?;
+    Ok(true)
+  }
+
   fn visit_isolated_alternatives<T: std::fmt::Debug + 'static, A, F>(
     &mut self,
     entries: &[A],
@@ -2254,10 +2281,8 @@ impl<'a> CBORValidator<'a> {
       .count()
       == MAX_MAP_UNWRAP_DEPTH
     {
-      return Err(Error::from_validator(
-        self,
-        "map unwrap recursion limit exceeded".into(),
-      ));
+      self.add_error("map unwrap recursion limit exceeded".into());
+      return Ok(());
     }
     let scope = MapUnwrap::enter(&mut self.state, marker);
     let result =
@@ -2855,6 +2880,15 @@ impl<'a> CBORValidator<'a> {
   where
     cbor::Error<T>: From<cbor::Error<std::io::Error>>,
   {
+    if !MapUnwrapReachability::scan(&self.state, std::slice::from_ref(choice)) {
+      let previous = self.map_unwrap_choices.take();
+      let result = self.visit_group_choice(choice);
+      self.map_unwrap_choices = previous;
+      result?;
+      return Ok(
+        self.errors.is_empty() && (self.check_unclaimed_map_pairs(keys) || self.errors.is_empty()),
+      );
+    }
     let checkpoint = self.clone();
     let search = Arc::new(Mutex::new(MapUnwrapChoices::default()));
     // Keep retrying unwrap arms until the entire enclosing group, including
@@ -2933,6 +2967,8 @@ where
   cbor::Error<T>: From<cbor::Error<std::io::Error>>,
 {
   fn validate(&mut self) -> std::result::Result<(), cbor::Error<T>> {
+    self.map_unwrap_choices = None;
+    self.map_unwrap_budget = Arc::new(AtomicUsize::new(MAX_MAP_UNWRAP_REPLAYS));
     self.numeric_target_checks = Arc::default();
     self.numeric_probe_recursions = Arc::default();
     self.controller_domain_checks = Arc::default();
@@ -3020,11 +3056,18 @@ where
       }
     }
 
-    let group_choice_alternates = group_choice_alternates_from_ident(self.state.cddl, &gr.name);
+    let mut group_choice_alternates = group_choice_alternates_from_ident(self.state.cddl, &gr.name);
     if !group_choice_alternates.is_empty() {
       self.state.is_multi_group_choice = true;
     }
 
+    if let Some(index) = self.planned_map_choice(group_choice_alternates.len() + 1) {
+      group_choice_alternates.push(&gr.entry);
+      let entry = group_choice_alternates.get(index).ok_or_else(|| {
+        Error::from_validator(self, "invalid named map group-choice replay index".into())
+      })?;
+      return self.visit_group_entry(entry);
+    }
     if self.visit_group_entry_alternatives::<T>(&group_choice_alternates)? {
       return Ok(());
     }
@@ -5499,7 +5542,9 @@ where
       self.state.is_multi_group_choice = true;
     }
 
-    if self.visit_group_entry_alternatives::<T>(&group_choice_alternates)? {
+    if self.visit_planned_group_reference::<T>(entry, &group_choice_alternates)?
+      || self.visit_group_entry_alternatives::<T>(&group_choice_alternates)?
+    {
       return Ok(());
     }
 
@@ -5528,7 +5573,7 @@ where
     g: &Group<'a>,
   ) -> visitor::Result<Error<T>> {
     let (min, max) = occurrence_bounds(occur.map(|o| o.occur));
-    if min != 0 || !matches!(self.cbor, Value::Map(_)) {
+    if !matches!(self.cbor, Value::Map(_)) || !uses_map_group_repetition(&self.state, g, min, max) {
       return walk_inline_group_entry(self, occur, g);
     }
     if let (Some(occurrence), [choice]) = (occur, g.group_choices.as_slice()) {
@@ -5546,7 +5591,8 @@ where
         }
       }
     }
-    self.visit_map_group_with_occurrence(min, max, false, |v| v.visit_group(g))
+    let replay = min > 0 && self.map_unwrap_choices.is_some();
+    self.visit_map_group_with_occurrence(min, max, replay, |v| v.visit_group(g))
   }
 
   fn visit_memberkey(&mut self, mk: &MemberKey<'a>) -> visitor::Result<Error<T>> {
@@ -7238,6 +7284,42 @@ mod tests {
       assert_eq!(
         error.reason,
         format!("unexpected key {:?}", Value::Integer((index as u64).into()))
+      );
+    }
+  }
+
+  #[test]
+  fn ordinary_optional_groups_leave_the_unwrap_budget_unused() {
+    let cddl =
+      crate::cddl_from_str("root = { ? (a: int // b: int), id: uint } / {}", true).unwrap();
+    let mut validator = CBORValidator::new(
+      &cddl,
+      Value::Map(Vec::new()),
+      #[cfg(feature = "additional-controls")]
+      None,
+    );
+    Validator::<Error<std::io::Error>>::validate(&mut validator).unwrap();
+    assert_eq!(
+      validator.map_unwrap_budget.load(Ordering::Relaxed),
+      MAX_MAP_UNWRAP_REPLAYS
+    );
+  }
+
+  #[test]
+  fn each_validation_gets_its_own_map_unwrap_budget() {
+    let cddl = crate::cddl_from_str("root = { ~m }\nm = { a: int // b: tstr }", true).unwrap();
+    let mut validator = CBORValidator::new(
+      &cddl,
+      Value::Map(vec![(Value::Text("b".into()), Value::Text("word".into()))]),
+      #[cfg(feature = "additional-controls")]
+      None,
+    );
+    // The second arm requires one replay on each validation.
+    for _ in 0..2 {
+      Validator::<Error<std::io::Error>>::validate(&mut validator).unwrap();
+      assert_eq!(
+        validator.map_unwrap_budget.load(Ordering::Relaxed),
+        MAX_MAP_UNWRAP_REPLAYS - 1
       );
     }
   }

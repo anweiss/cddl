@@ -52,7 +52,7 @@ isolated loopback static server and close it afterwards.
 
 Commit npm and Cargo lockfiles. Use `npm run check:versions` when editing
 manifests. Keep `pest`, `pest_derive`, `pest_generator`, `pest_meta` and
-`pest_vm` pinned to the same exact release; the supported family is 2.9.6.
+`pest_vm` pinned to the same exact release; the supported family is 2.9.7.
 Pest's stack-guard path uses `stacker`/`psm` and requires a host C toolchain.
 Since Pest 2.9.5, stacker checks are opt-in for non-native targets; do not enable
 that feature for WASM without validating the target. Before changing the
@@ -67,14 +67,8 @@ the extension and client also constrain glob. Run `npm run test:dependencies`
 after changing these overrides. It exercises the matching and discovery APIs
 the affected tools use.
 
-minimatch 11 removed `makeRe()`, which vscode-languageclient 10.1.2 and 11.0.0
-still call to reject empty patterns. The client's `postinstall` script,
-`cddl-lsp/client/scripts/patch-languageclient.cjs`, replaces those two checks
-with the equivalent `matcher.set.length === 0` test. It refuses unknown
-language client versions or unexpected source. The client webpack build and
-`npm --prefix cddl-lsp run compile` fail if the patch is missing, for example
-after installing with `--ignore-scripts`. Remove the script, hook and checks
-once a vscode-languageclient release depends on minimatch 11.0.1 or newer.
+vscode-languageclient 12 uses minimatch 11 and rejects patterns with an empty
+match set, so the extension does not need a local language client patch.
 
 Cargo features are the project's feature flags. `Cargo.toml` defines
 `json`, `cbor`, `additional-controls`, `ast-span`, `ast-comments`, `lsp` and

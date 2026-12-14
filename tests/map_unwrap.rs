@@ -81,11 +81,20 @@ fn unwrap_occurrence_and_generic_bindings_are_local_to_the_group() {
 
 #[test]
 fn unwrap_counts_complete_group_repetitions() {
-  let schema = "r = { 2*2 ~m }\nm = { tstr => int }";
-  check(schema, r#"{}"#, false);
-  check(schema, r#"{"a":1}"#, false);
-  check(schema, r#"{"a":1,"b":2}"#, true);
-  check(schema, r#"{"a":1,"b":2,"c":3}"#, false);
+  for schema in [
+    "r = { 2*2 ~m }\nm = { tstr => int }",
+    "r = { 2*2 (~m,) }\nm = { tstr => int }",
+  ] {
+    check(schema, r#"{}"#, false);
+    check(schema, r#"{"a":1}"#, false);
+    check(schema, r#"{"a":1,"b":2}"#, true);
+    check(schema, r#"{"a":1,"b":2,"c":3}"#, false);
+  }
+  let paired = "r = { 2*2 (~left, ~right) }
+left = { (\"a\" / \"b\") => int }
+right = { (\"c\" / \"d\") => bool }";
+  check(paired, r#"{"a":1,"b":2,"c":true,"d":false}"#, true);
+  check(paired, r#"{"a":1,"b":2,"c":true,"d":3}"#, false);
   check("r = { 2*2 ~m }\nm = {}", r#"{}"#, true);
 }
 
@@ -123,6 +132,42 @@ fn unwrap_resolves_generic_aliases_in_their_defining_scope() {
 }
 
 #[test]
+fn unwrap_from_a_generic_group_argument_can_retry_its_alternatives() {
+  let schema = "r = { wrapper<~inner>, tail: tstr }
+wrapper<T> = (outer<T>,)
+outer<T> = (T, count: int)
+inner = { tail: tstr // value: tstr }";
+  check(schema, r#"{"count":1,"tail":"t","value":"v"}"#, true);
+  check(schema, r#"{"count":1,"tail":"t"}"#, false);
+}
+
+#[test]
+fn unwrap_keeps_a_finite_arm_after_a_bounded_recursive_group_arm() {
+  let schema = "r = { ~m<int> }\nm<T> = { ~m<[T]> } / { a: T }";
+  check(schema, r#"{"a":1}"#, true);
+  check(schema, r#"{"a":[1]}"#, true);
+}
+
+#[test]
+fn unwrap_uses_bound_inline_map_members_and_occurrence() {
+  let schema = "r = { tail: bool, ~outer<{ b: int }> }\nouter<T> = { ? ~T }\nT = { a: tstr }";
+  check(schema, r#"{"tail":true,"b":1}"#, true);
+  check(schema, r#"{"tail":true}"#, true);
+  let repeated = "r = { ~outer<{ tstr => int }> }\nouter<T> = { 2*2 ~T }";
+  check(repeated, r#"{"a":1,"b":2}"#, true);
+  check(repeated, r#"{"a":1}"#, false);
+}
+
+#[test]
+fn unwrap_keeps_finite_arms_of_recursive_generic_aliases() {
+  for alternatives in ["{ a: T } / m<[T]>", "m<[T]> / { a: T }"] {
+    let schema = format!("r = {{ ~m<int> }}\nm<T> = {alternatives}");
+    check(&schema, r#"{"a":1}"#, true);
+    check(&schema, r#"{"a":[1]}"#, true);
+  }
+}
+
+#[test]
 fn unwrap_retries_choices_and_repetitions_with_required_siblings() {
   check(
     "r = { ~m, b: tstr }\nm = { (b: tstr // a: tstr) }",
@@ -131,6 +176,11 @@ fn unwrap_retries_choices_and_repetitions_with_required_siblings() {
   );
   check(
     "r = { ~m, b: tstr }\nm = { g<tstr> }\ng<T> = (b: T // a: T)",
+    r#"{"a":"x","b":"y"}"#,
+    true,
+  );
+  check(
+    "r = { ~m, b: tstr }\nm = { g }\ng = (a: tstr)\ng //= (b: tstr)",
     r#"{"a":"x","b":"y"}"#,
     true,
   );

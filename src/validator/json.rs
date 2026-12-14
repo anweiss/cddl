@@ -1824,10 +1824,8 @@ impl<'a> JSONValidator<'a> {
       .count()
       == MAX_MAP_UNWRAP_DEPTH
     {
-      return Err(Error::from_validator(
-        self,
-        "map unwrap recursion limit exceeded".into(),
-      ));
+      self.add_error("map unwrap recursion limit exceeded".into());
+      return Ok(());
     }
     let _depth = self.enter_map_rule()?;
     let scope = MapUnwrap::enter(&mut self.state, marker);
@@ -4957,18 +4955,19 @@ impl<'a> Visitor<'a, '_, Error> for JSONValidator<'a> {
     occur: Option<&Occurrence<'a>>,
     g: &Group<'a>,
   ) -> visitor::Result<Error> {
-    let may_be_absent = occurrence_bounds(occur.map(|o| o.occur)).0 == 0;
-    if !may_be_absent || !matches!(self.json.as_ref(), Value::Object(_)) {
+    let (min, max) = occurrence_bounds(occur.map(|o| o.occur));
+    if !matches!(self.json.as_ref(), Value::Object(_))
+      || !uses_map_group_repetition(&self.state, g, min, max)
+    {
       return walk_inline_group_entry(self, occur, g);
     }
-    let max = occurrence_bounds(occur.map(|o| o.occur)).1;
-    if self.skip_proven_optional_choices(g, None, max != Some(0))? {
+    if min == 0 && self.skip_proven_optional_choices(g, None, max != Some(0))? {
       return Ok(());
     }
     if let (Some(member), Some(occurrence)) = (self.batchable_map_member(g, None, self, 0), occur) {
       return self.visit_batched_map_member(member, occurrence);
     }
-    self.visit_zero_minimum_group(max, |validator| validator.visit_group(g))
+    self.visit_map_group_repetitions(min, max, min > 0, |validator| validator.visit_group(g))
   }
 
   fn visit_memberkey(&mut self, mk: &MemberKey<'a>) -> visitor::Result<Error> {
