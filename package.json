@@ -35,7 +35,7 @@
   },
   "devDependencies": {
     "@eslint/js": "10.0.1",
-    "@playwright/test": "1.65.1",
+    "@playwright/test": "1.65.2",
     "@types/node": "26.6.6",
     "@typescript-eslint/eslint-plugin": "8.72.2",
     "@typescript-eslint/parser": "8.73.0",
@@ -44,7 +44,7 @@
     "globals": "17.14.0",
     "jscpd": "5.4.3",
     "jsdom": "31.0.1",
-    "knip": "6.47.0",
+    "knip": "6.53.0",
     "prettier": "3.9.10",
     "typescript": "6.0.3",
     "vitest": "5.1.2"

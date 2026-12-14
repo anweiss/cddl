@@ -1894,10 +1894,40 @@ fn convert_cddl<'a>(mut pairs: Pairs<'a, Rule>, input: &'a str) -> Result<ast::C
   })
 }
 
+#[cfg(feature = "ast-span")]
+fn rule_syntax_end(pair: Pair<'_, Rule>, input: &str, mut end: usize) -> usize {
+  for child in pair.into_inner().rev() {
+    let span = child.as_span();
+    if span.start() >= end {
+      continue;
+    }
+    if span.end() < end {
+      break;
+    }
+    if child.as_rule() != Rule::COMMENT {
+      return rule_syntax_end(child, input, end);
+    }
+    end = trim_rule_whitespace(input, span.start());
+  }
+  end
+}
+
+#[cfg(feature = "ast-span")]
+fn trim_rule_whitespace(input: &str, end: usize) -> usize {
+  input[..end].trim_end_matches([' ', '\t', '\r', '\n']).len()
+}
+
 /// Convert a Pest rule Pair to AST Rule
 fn convert_rule<'a>(pair: Pair<'a, Rule>, input: &'a str) -> Result<ast::Rule<'a>, Error> {
   #[cfg(feature = "ast-span")]
-  let span = pest_span_to_ast_span(&pair.as_span(), input);
+  let span = {
+    let (start, end, line) = pest_span_to_ast_span(&pair.as_span(), input);
+    (
+      start,
+      rule_syntax_end(pair.clone(), input, trim_rule_whitespace(input, end)),
+      line,
+    )
+  };
 
   let mut inner = pair.into_inner();
   let first = inner.next().ok_or_else(|| Error::PARSER {
@@ -4761,6 +4791,41 @@ mod wasm_compat_tests {
     // Test that \u2318 produces ⌘
     let unescaped = unescape_text(r#"\u2318"#);
     assert_eq!(unescaped, "⌘");
+  }
+
+  #[test]
+  fn test_text_value_escapes_survive_printing() {
+    for input in [
+      r#"a = tstr .regexp "^\\d+$""#,
+      r#"a = "say \"hi\"""#,
+      r#"a = { "x\"y": uint }"#,
+    ] {
+      let cddl = cddl_from_pest_str(input).unwrap();
+      let printed = cddl.to_string();
+      let reparsed = cddl_from_pest_str(&printed)
+        .unwrap_or_else(|e| panic!("{:?} printed as {:?} fails to parse: {}", input, printed, e));
+      assert_eq!(printed.trim_end(), input);
+      assert_eq!(reparsed.to_string(), printed);
+    }
+  }
+
+  #[cfg(feature = "ast-span")]
+  #[test]
+  fn test_rule_span_excludes_trailing_trivia() {
+    for rule in [
+      "a = 1",
+      "a = tstr / uint",
+      "a = uint .size 1",
+      "a = #6.0",
+      "a = [ ; inside\n tstr ]",
+      "a = \"a;b\"",
+      "$$a //= (b: tstr)",
+    ] {
+      let input = format!("{rule}  ; trailing\n\n; doc for next\nnext = 2\n");
+      let ast = cddl_from_pest_str(&input).unwrap();
+      let (start, end, _) = ast.rules[0].span();
+      assert_eq!(&input[start..end], rule);
+    }
   }
 
   #[test]
