@@ -747,6 +747,112 @@ fn map_unwrap_operand<'a, 'b>(
 }
 
 #[cfg(any(feature = "json", feature = "cbor"))]
+fn uses_map_group_repetition(
+  state: &ValidationState<'_>,
+  group: &Group<'_>,
+  min: usize,
+  max: Option<usize>,
+) -> bool {
+  min == 0
+    || ((min, max) != (1, Some(1)) && MapUnwrapReachability::scan(state, &group.group_choices))
+}
+
+/// A conservative scan for same-map unwraps, including generic arguments that
+/// substitution may move into group position. It does not instantiate ASTs.
+#[cfg(any(feature = "json", feature = "cbor"))]
+struct MapUnwrapReachability<'s, 'a> {
+  cddl: &'a CDDL<'a>,
+  entries: Vec<&'s GroupEntry<'a>>,
+  types: Vec<&'s Type1<'a>>,
+  visited: HashSet<String>,
+}
+
+#[cfg(any(feature = "json", feature = "cbor"))]
+impl<'s, 'a> MapUnwrapReachability<'s, 'a> {
+  fn scan(state: &'s ValidationState<'a>, choices: &'s [GroupChoice<'a>]) -> bool {
+    let mut scan = Self {
+      cddl: state.cddl,
+      entries: Self::entries(choices).collect(),
+      types: state
+        .generic_rules
+        .iter()
+        .find(|rule| Some(rule.name) == state.eval_generic_rule)
+        .map_or_else(Vec::new, |rule| {
+          rule.args.iter().rev().take(rule.params.len()).collect()
+        }),
+      visited: HashSet::new(),
+    };
+    loop {
+      if let Some(entry) = scan.entries.pop() {
+        if scan.visit_entry(entry) {
+          return true;
+        }
+      } else if let Some(ty) = scan.types.pop() {
+        if scan.visit_type(ty) {
+          return true;
+        }
+      } else {
+        return false;
+      }
+    }
+  }
+
+  fn entries(choices: &'s [GroupChoice<'a>]) -> impl Iterator<Item = &'s GroupEntry<'a>> {
+    choices
+      .iter()
+      .flat_map(|choice| choice.group_entries.iter().map(|(entry, _)| entry))
+  }
+
+  fn visit_ref(&mut self, ident: &Identifier<'a>, args: Option<&'s GenericArgs<'a>>) {
+    self.types.extend(
+      args
+        .into_iter()
+        .flat_map(|args| args.args.iter().map(|arg| arg.arg.as_ref())),
+    );
+    if self.visited.insert(qualified_ident_key(ident)) {
+      if let Some(Rule::Group { rule, .. }) = rule_from_ident(self.cddl, ident) {
+        self.entries.push(&rule.entry);
+      }
+      for entry in group_choice_alternates_from_ident(self.cddl, ident) {
+        self.entries.push(entry);
+      }
+    }
+  }
+
+  fn visit_entry(&mut self, entry: &'s GroupEntry<'a>) -> bool {
+    match entry {
+      GroupEntry::ValueMemberKey { ge, .. } => return map_unwrap_operand(ge).is_some(),
+      GroupEntry::InlineGroup { group, .. } => {
+        self.entries.extend(Self::entries(&group.group_choices));
+      }
+      GroupEntry::TypeGroupname { ge, .. } => self.visit_ref(&ge.name, ge.generic_args.as_ref()),
+    }
+    false
+  }
+
+  fn visit_type(&mut self, ty: &'s Type1<'a>) -> bool {
+    if ty.operator.is_some() {
+      return false;
+    }
+    match &ty.type2 {
+      Type2::Unwrap { .. } => return true,
+      Type2::Typename {
+        ident,
+        generic_args,
+        ..
+      } => self.visit_ref(ident, generic_args.as_ref()),
+      Type2::ParenthesizedType { pt, .. } => {
+        self
+          .types
+          .extend(pt.type_choices.iter().map(|choice| &choice.type1));
+      }
+      _ => {}
+    }
+    false
+  }
+}
+
+#[cfg(any(feature = "json", feature = "cbor"))]
 struct MapUnwrap<'a> {
   identity: String,
   group: Cow<'a, Group<'a>>,

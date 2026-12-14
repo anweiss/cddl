@@ -51,35 +51,6 @@ impl MapUnwrapChoices {
     Some(self.path.get(index).copied().unwrap_or(0))
   }
 
-  fn reaches_unwrap<'a>(cddl: &CDDL<'a>, choice: &GroupChoice<'a>) -> bool {
-    let mut pending = choice
-      .group_entries
-      .iter()
-      .map(|(entry, _)| entry)
-      .collect::<Vec<_>>();
-    let mut visited = HashSet::new();
-    while let Some(entry) = pending.pop() {
-      match entry {
-        GroupEntry::ValueMemberKey { ge, .. } if map_unwrap_operand(ge).is_some() => return true,
-        GroupEntry::InlineGroup { group, .. } => pending.extend(
-          group
-            .group_choices
-            .iter()
-            .flat_map(|choice| &choice.group_entries)
-            .map(|(entry, _)| entry),
-        ),
-        GroupEntry::TypeGroupname { ge, .. } if visited.insert(qualified_ident_key(&ge.name)) => {
-          if let Some(Rule::Group { rule, .. }) = rule_from_ident(cddl, &ge.name) {
-            pending.push(&rule.entry);
-          }
-          pending.extend(group_choice_alternates_from_ident(cddl, &ge.name));
-        }
-        _ => {}
-      }
-    }
-    false
-  }
-
   fn advance(&mut self) -> bool {
     self.path.resize(self.widths.len(), 0);
     for (index, width) in self.widths.drain(..).enumerate().rev() {
@@ -2310,10 +2281,8 @@ impl<'a> CBORValidator<'a> {
       .count()
       == MAX_MAP_UNWRAP_DEPTH
     {
-      return Err(Error::from_validator(
-        self,
-        "map unwrap recursion limit exceeded".into(),
-      ));
+      self.add_error("map unwrap recursion limit exceeded".into());
+      return Ok(());
     }
     let scope = MapUnwrap::enter(&mut self.state, marker);
     let result =
@@ -2911,7 +2880,7 @@ impl<'a> CBORValidator<'a> {
   where
     cbor::Error<T>: From<cbor::Error<std::io::Error>>,
   {
-    if !MapUnwrapChoices::reaches_unwrap(self.state.cddl, choice) {
+    if !MapUnwrapReachability::scan(&self.state, std::slice::from_ref(choice)) {
       let previous = self.map_unwrap_choices.take();
       let result = self.visit_group_choice(choice);
       self.map_unwrap_choices = previous;
@@ -5604,7 +5573,7 @@ where
     g: &Group<'a>,
   ) -> visitor::Result<Error<T>> {
     let (min, max) = occurrence_bounds(occur.map(|o| o.occur));
-    if min != 0 || !matches!(self.cbor, Value::Map(_)) {
+    if !matches!(self.cbor, Value::Map(_)) || !uses_map_group_repetition(&self.state, g, min, max) {
       return walk_inline_group_entry(self, occur, g);
     }
     if let (Some(occurrence), [choice]) = (occur, g.group_choices.as_slice()) {
@@ -5622,7 +5591,8 @@ where
         }
       }
     }
-    self.visit_map_group_with_occurrence(min, max, false, |v| v.visit_group(g))
+    let replay = min > 0 && self.map_unwrap_choices.is_some();
+    self.visit_map_group_with_occurrence(min, max, replay, |v| v.visit_group(g))
   }
 
   fn visit_memberkey(&mut self, mk: &MemberKey<'a>) -> visitor::Result<Error<T>> {

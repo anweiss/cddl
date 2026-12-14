@@ -170,20 +170,25 @@ impl<'a, 'b> Visitor<'a, 'b, fmt::Error> for SubstitutionWork<'_, 'a> {
 
   fn visit_type2(&mut self, value: &'b Type2<'a>) -> fmt::Result {
     self.descend(|work| {
-      if let Type2::Typename {
-        ident,
-        generic_args,
-        ..
-      } = value
-      {
-        if let Some(arguments) = generic_args {
-          work.visit_generic_args(arguments)?;
-        } else if let Some(argument) = work
-          .bindings
-          .and_then(|bindings| param_binding(bindings, ident))
-        {
-          return work.bound_argument(argument);
+      match value {
+        Type2::Typename {
+          generic_args: Some(arguments),
+          ..
+        } => work.visit_generic_args(arguments)?,
+        Type2::Typename { ident, .. }
+        | Type2::Unwrap {
+          ident,
+          generic_args: None,
+          ..
+        } => {
+          if let Some(argument) = work
+            .bindings
+            .and_then(|bindings| param_binding(bindings, ident))
+          {
+            return work.bound_argument(argument);
+          }
         }
+        _ => {}
       }
       crate::visitor::walk_type2(work, value)
     })
@@ -314,6 +319,26 @@ fn enumeration_reference<'a>(
 #[cfg(all(test, not(target_arch = "wasm32")))]
 mod tests {
   use super::*;
+
+  #[test]
+  fn substitution_budget_includes_the_bound_unwrap_operand() {
+    let cddl = crate::cddl_from_str("outer = { ~member }\nmember = { value: int }", true).unwrap();
+    let [Rule::Type { rule: outer, .. }, Rule::Type { rule: member, .. }] = cddl.rules.as_slice()
+    else {
+      panic!("expected two map rules");
+    };
+    let outer = &outer.value.type_choices[0].type1;
+    let member = &member.value.type_choices[0].type1;
+    let empty = HashMap::new();
+    let mut unbound = SubstitutionWork::new(&empty);
+    unbound.visit_type1(outer).unwrap();
+    let bindings = HashMap::from([("member", member.clone())]);
+    let mut bounded = SubstitutionWork::new(&bindings);
+    bounded.remaining = MAX_GENERIC_STRUCTURE_WORK - unbound.remaining;
+
+    assert!(bounded.visit_type1(outer).is_err());
+    assert!(numeric_substitution_fits(outer, &bindings));
+  }
 
   #[test]
   fn marker_depth_compares_complete_raw_locations() {
