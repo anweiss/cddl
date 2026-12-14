@@ -2311,6 +2311,15 @@ impl<'a> CBORValidator<'a> {
       }
     }
     if let GroupEntry::TypeGroupname { ge, .. } = entry {
+      if matches!(self.cbor, Value::Map(_)) {
+        if let Some((min, max)) = repeated_named_unwrap_bounds(&self.state, entry) {
+          let mut once = ge.clone();
+          once.occur = None;
+          return self.visit_map_group_with_occurrence(min, max, true, |validator| {
+            validator.visit_type_groupname_entry(&once)
+          });
+        }
+      }
       if ge.occur.is_some()
         && occurrence_bounds(ge.occur.as_ref().map(|o| o.occur)).0 == 0
         && matches!(self.cbor, Value::Map(_))
@@ -2880,7 +2889,7 @@ impl<'a> CBORValidator<'a> {
   where
     cbor::Error<T>: From<cbor::Error<std::io::Error>>,
   {
-    if !MapUnwrapReachability::scan(&self.state, std::slice::from_ref(choice)) {
+    if !MapUnwrapReachability::in_choices(&self.state, std::slice::from_ref(choice)) {
       let previous = self.map_unwrap_choices.take();
       let result = self.visit_group_choice(choice);
       self.map_unwrap_choices = previous;

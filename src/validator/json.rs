@@ -1068,6 +1068,15 @@ impl<'a> JSONValidator<'a> {
       }
     }
     if let GroupEntry::TypeGroupname { ge, .. } = entry {
+      if matches!(self.json.as_ref(), Value::Object(_)) {
+        if let Some((min, max)) = repeated_named_unwrap_bounds(&self.state, entry) {
+          let mut once = ge.clone();
+          once.occur = None;
+          return self.visit_map_group_repetitions(min, max, true, |validator| {
+            validator.visit_type_groupname_entry(&once)
+          });
+        }
+      }
       if ge.occur.is_some()
         && occurrence_bounds(ge.occur.as_ref().map(|o| o.occur)).0 == 0
         && matches!(self.json.as_ref(), Value::Object(_))

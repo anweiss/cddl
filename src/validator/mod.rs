@@ -754,7 +754,21 @@ fn uses_map_group_repetition(
   max: Option<usize>,
 ) -> bool {
   min == 0
-    || ((min, max) != (1, Some(1)) && MapUnwrapReachability::scan(state, &group.group_choices))
+    || ((min, max) != (1, Some(1))
+      && MapUnwrapReachability::in_choices(state, &group.group_choices))
+}
+
+#[cfg(any(feature = "json", feature = "cbor"))]
+fn repeated_named_unwrap_bounds(
+  state: &ValidationState<'_>,
+  entry: &GroupEntry<'_>,
+) -> Option<(usize, Option<usize>)> {
+  let GroupEntry::TypeGroupname { ge, .. } = entry else {
+    return None;
+  };
+  let bounds = occurrence_bounds(Some(ge.occur.as_ref()?.occur));
+  (bounds != (1, Some(1)) && MapUnwrapReachability::scan(state, std::iter::once(entry)))
+    .then_some(bounds)
 }
 
 /// A conservative scan for same-map unwraps, including generic arguments that
@@ -769,10 +783,17 @@ struct MapUnwrapReachability<'s, 'a> {
 
 #[cfg(any(feature = "json", feature = "cbor"))]
 impl<'s, 'a> MapUnwrapReachability<'s, 'a> {
-  fn scan(state: &'s ValidationState<'a>, choices: &'s [GroupChoice<'a>]) -> bool {
+  fn in_choices(state: &'s ValidationState<'a>, choices: &'s [GroupChoice<'a>]) -> bool {
+    Self::scan(state, Self::entries(choices))
+  }
+
+  fn scan(
+    state: &'s ValidationState<'a>,
+    entries: impl Iterator<Item = &'s GroupEntry<'a>>,
+  ) -> bool {
     let mut scan = Self {
       cddl: state.cddl,
-      entries: Self::entries(choices).collect(),
+      entries: entries.collect(),
       types: state
         .generic_rules
         .iter()

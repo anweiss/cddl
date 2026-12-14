@@ -84,6 +84,8 @@ fn unwrap_counts_complete_group_repetitions() {
   for schema in [
     "r = { 2*2 ~m }\nm = { tstr => int }",
     "r = { 2*2 (~m,) }\nm = { tstr => int }",
+    "r = { 2*2 g }\ng = (~m,)\nm = { tstr => int }",
+    "r = { 2*2 g<int> }\ng<T> = (~m<T>,)\nm<T> = { tstr => T }",
   ] {
     check(schema, r#"{}"#, false);
     check(schema, r#"{"a":1}"#, false);
