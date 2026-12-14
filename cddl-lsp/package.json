@@ -124,7 +124,7 @@
     "deploy": "vsce publish"
   },
   "devDependencies": {
-    "@types/node": "^26.6.6",
+    "@types/node": "^26.6.11",
     "@vscode/vsce": "^4.1.1",
     "esbuild-loader": "^4.5.0",
     "merge-options": "^3.0.4",
