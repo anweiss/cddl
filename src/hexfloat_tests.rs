@@ -45,7 +45,9 @@ fn hexfloat_literals_reject_inexact_binary_values() {
     let error = cddl_from_str(input, false).unwrap_err();
     assert!(
       error.contains("finite and exactly representable as f64"),
-      "{input}: {error}"
+      "{}: {}",
+      input,
+      error
     );
   }
 }
