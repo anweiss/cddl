@@ -39,6 +39,7 @@
   },
   "overrides": {
     "serialize-javascript": "^7.0.5",
-    "dompurify": "^3.4.17"
+    "dompurify": "^3.5.1",
+    "css-what": "^8.1.0"
   }
 }
