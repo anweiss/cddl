@@ -371,7 +371,7 @@
 //! ### Validating JSON
 //!
 //! ```rust
-//! # #[cfg(feature = "json")] {
+//! # #[cfg(all(feature = "json", not(feature = "lsp"), not(target_arch = "wasm32")))] {
 //! use cddl::validate_json_from_str;
 //!
 //! let cddl = r#"person = {
@@ -387,7 +387,9 @@
 //! }"#;
 //!
 //! #[cfg(not(feature = "additional-controls"))]
-//! assert!(validate_json_from_str(cddl, json).is_ok())
+//! assert!(validate_json_from_str(cddl, json).is_ok());
+//! # #[cfg(feature = "additional-controls")]
+//! # assert!(validate_json_from_str(cddl, json, None).is_ok());
 //! # }
 //! ```
 //!
@@ -548,7 +550,7 @@
 //! You can activate features during validation as follows:
 //!
 //! ```rust
-//! # #[cfg(feature = "json")] {
+//! # #[cfg(all(feature = "json", not(feature = "lsp"), not(target_arch = "wasm32")))] {
 //! use cddl::validate_json_from_str;
 //!
 //! let cddl = r#"
@@ -579,7 +581,7 @@
 //! ### Validating CBOR
 //!
 //! ```rust
-//! # #[cfg(feature = "cbor")] {
+//! # #[cfg(all(feature = "cbor", not(feature = "lsp"), not(target_arch = "wasm32")))] {
 //! use cddl::validate_cbor_from_slice;
 //!
 //! let cddl = r#"rule = false"#;
@@ -587,7 +589,9 @@
 //! let cbor = b"\xF4";
 //!
 //! #[cfg(not(feature = "additional-controls"))]
-//! assert!(validate_cbor_from_slice(cddl, cbor).is_ok())
+//! assert!(validate_cbor_from_slice(cddl, cbor).is_ok());
+//! # #[cfg(feature = "additional-controls")]
+//! # assert!(validate_cbor_from_slice(cddl, cbor, None).is_ok());
 //! # }
 //! ```
 //!
@@ -638,7 +642,7 @@
 //! strings as follows:
 //!
 //! ```rust
-//! # #[cfg(all(feature = "cbor", feature = "additional-controls"))] {
+//! # #[cfg(all(feature = "cbor", feature = "additional-controls", not(feature = "lsp"), not(target_arch = "wasm32")))] {
 //! use cddl::validate_cbor_from_slice;
 //!
 //! let cddl = r#"
@@ -702,6 +706,9 @@ pub mod visitor;
 
 #[cfg(not(target_arch = "wasm32"))]
 mod parser_tests;
+
+#[cfg(all(test, feature = "_build-parser"))]
+mod hexfloat_tests;
 
 #[doc(inline)]
 pub use self::{

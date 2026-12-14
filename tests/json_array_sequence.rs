@@ -22,6 +22,7 @@
 //! header of tests/cbor_array_sequence.rs.
 #![cfg(feature = "std")]
 #![cfg(feature = "json")]
+#![cfg(not(feature = "lsp"))]
 #![cfg(not(target_arch = "wasm32"))]
 
 use cddl::validate_json_from_str;

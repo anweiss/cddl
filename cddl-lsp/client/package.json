@@ -12,18 +12,15 @@
   "engines": {
     "vscode": "^1.91.0"
   },
-  "scripts": {
-    "postinstall": "node scripts/patch-languageclient.cjs"
-  },
   "dependencies": {
-    "vscode-languageclient": "^11.0.0"
+    "vscode-languageclient": "^12.0.0"
   },
   "devDependencies": {
     "@types/mocha": "^10.0.10",
-    "@types/node": "^26.6.6",
+    "@types/node": "^26.6.11",
     "@types/vscode": "^1.146.0",
     "@vscode/test-electron": "^3.1.0",
-    "glob": "^14.0.6",
+    "glob": "^15.0.0",
     "mocha": "^12.0.3"
   },
   "overrides": {

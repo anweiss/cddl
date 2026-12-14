@@ -1,6 +1,7 @@
 #![cfg(feature = "std")]
 #![cfg(feature = "cbor")]
 #![cfg(feature = "freezer")]
+#![cfg(not(feature = "lsp"))]
 #![cfg(not(target_arch = "wasm32"))]
 
 use cddl::validator::validate_cbor_from_slice;

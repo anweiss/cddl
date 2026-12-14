@@ -2,8 +2,11 @@
 #![cfg(feature = "cbor")]
 #![cfg(not(target_arch = "wasm32"))]
 
-use cddl::{ast, parser, validator::validate_cbor_from_slice};
+#[cfg(not(feature = "lsp"))]
+use cddl::validator::validate_cbor_from_slice;
+use cddl::{ast, parser};
 
+#[cfg(not(feature = "lsp"))]
 fn cbor(hex: &str) -> Vec<u8> {
   assert!(hex.len() % 2 == 0, "hex input must have an even length");
   (0..hex.len())
@@ -12,14 +15,15 @@ fn cbor(hex: &str) -> Vec<u8> {
     .collect()
 }
 
-fn assert_valid_claim(cddl_input: &str, cbor_hex: &str) {
+fn assert_valid_claim(cddl_input: &str, _cbor_hex: &str) {
   parser::cddl_from_str(cddl_input, false)
     .unwrap_or_else(|e| panic!("unchecked parser rejected {:?}: {}", cddl_input, e));
   ast::CDDL::from_slice(cddl_input.as_bytes())
     .unwrap_or_else(|e| panic!("checked parser rejected {:?}: {}", cddl_input, e));
+  #[cfg(not(feature = "lsp"))]
   validate_cbor_from_slice(
     cddl_input,
-    &cbor(cbor_hex),
+    &cbor(_cbor_hex),
     #[cfg(feature = "additional-controls")]
     None,
   )
@@ -269,6 +273,7 @@ fn decimal_leading_zero_regroups_in_arrays() {
   // uint literal, but in group contexts (where no separating whitespace is required) it is
   // RFC-derivable as the two entries `0 42`, so [042] accepts CBOR [0, 42] — and only that.
   assert_valid_claim("thing = [042]", "8200182a");
+  #[cfg(not(feature = "lsp"))]
   assert!(
     validate_cbor_from_slice(
       "thing = [042]",

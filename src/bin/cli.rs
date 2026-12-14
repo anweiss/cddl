@@ -1,23 +1,27 @@
 #![cfg(all(feature = "cbor", feature = "json", feature = "csv-validate"))]
-#![cfg(not(feature = "lsp"))]
 #![cfg(not(test))]
 #![allow(unused_imports)]
 #![allow(unused_macros)]
 
+#[cfg(not(feature = "lsp"))]
 #[macro_use]
 extern crate log;
 
+#[cfg(not(feature = "lsp"))]
 use cddl::cddl_from_str;
-#[cfg(all(feature = "modules", not(target_arch = "wasm32")))]
+#[cfg(all(feature = "modules", not(feature = "lsp"), not(target_arch = "wasm32")))]
 use cddl::modules::{resolve_modules, FsModuleSource, ModuleError, ResolveOptions};
-#[cfg(not(target_arch = "wasm32"))]
+#[cfg(all(not(feature = "lsp"), not(target_arch = "wasm32")))]
 use cddl::{
   parser::root_type_name_from_cddl_str, validate_cbor_from_slice, validate_csv_from_str,
   validate_json_from_str,
 };
+#[cfg(not(feature = "lsp"))]
 use clap::{ArgAction, ArgGroup, Args, Parser, Subcommand};
 
+#[cfg(not(feature = "lsp"))]
 use simplelog::*;
+#[cfg(not(feature = "lsp"))]
 use std::{
   error::Error,
   fs::{self, File},
@@ -27,16 +31,17 @@ use std::{
 
 /// Help text for `--include-path`, whose separator is platform-specific: `;` on
 /// Windows, where `:` occurs in drive-letter paths, and `:` elsewhere.
-#[cfg(all(feature = "modules", windows))]
+#[cfg(all(feature = "modules", not(feature = "lsp"), windows))]
 const INCLUDE_PATH_HELP: &str =
   "Semicolon-separated module search path; defaults to CDDL_INCLUDE_PATH, then \".;\"";
 
 /// Help text for `--include-path`, whose separator is platform-specific: `;` on
 /// Windows, where `:` occurs in drive-letter paths, and `:` elsewhere.
-#[cfg(all(feature = "modules", not(windows)))]
+#[cfg(all(feature = "modules", not(feature = "lsp"), not(windows)))]
 const INCLUDE_PATH_HELP: &str =
   "Colon-separated module search path; defaults to CDDL_INCLUDE_PATH, then \".:\"";
 
+#[cfg(not(feature = "lsp"))]
 #[derive(Parser)]
 #[clap(author, version, about = "Tool for verifying conformance of CDDL definitions against RFC 8610 and for validating JSON documents and CBOR binary files", long_about = None)]
 struct Cli {
@@ -48,6 +53,7 @@ struct Cli {
   command: Commands,
 }
 
+#[cfg(not(feature = "lsp"))]
 #[derive(Subcommand)]
 enum Commands {
   #[clap(name = "compile-cddl", about = "Compile CDDL against RFC 8610")]
@@ -94,6 +100,7 @@ enum Commands {
   },
 }
 
+#[cfg(not(feature = "lsp"))]
 #[derive(Args)]
 #[clap(about = "Validate JSON, CBOR, and/or CSV against a CDDL definition")]
 #[clap(group(ArgGroup::new("targets").required(true).multiple(true).args(&["stdin", "json", "cbor", "csv"])))]
@@ -139,6 +146,7 @@ struct Validate {
   stdin: bool,
 }
 
+#[cfg(not(feature = "lsp"))]
 macro_rules! error {
     ($ci: expr, $($args: tt)+ ) => {
       log::error!($($args)+);
@@ -148,7 +156,7 @@ macro_rules! error {
     };
 }
 
-#[cfg(not(target_arch = "wasm32"))]
+#[cfg(all(not(feature = "lsp"), not(target_arch = "wasm32")))]
 fn main() -> Result<(), Box<dyn Error>> {
   TermLogger::init(
     LevelFilter::Info,
@@ -162,7 +170,7 @@ fn main() -> Result<(), Box<dyn Error>> {
   run_command(&Cli::parse())
 }
 
-#[cfg(not(target_arch = "wasm32"))]
+#[cfg(all(not(feature = "lsp"), not(target_arch = "wasm32")))]
 fn run_command(cli: &Cli) -> Result<(), Box<dyn Error>> {
   match &cli.command {
     Commands::CompileCddl { file } => compile_cddl(file, cli.ci)?,
@@ -180,7 +188,7 @@ fn run_command(cli: &Cli) -> Result<(), Box<dyn Error>> {
   Ok(())
 }
 
-#[cfg(not(target_arch = "wasm32"))]
+#[cfg(all(not(feature = "lsp"), not(target_arch = "wasm32")))]
 fn compile_cddl(file: &str, ci: bool) -> Result<(), Box<dyn Error>> {
   let path = Path::new(file);
   if !path.exists() {
@@ -193,7 +201,7 @@ fn compile_cddl(file: &str, ci: bool) -> Result<(), Box<dyn Error>> {
   Ok(())
 }
 
-#[cfg(not(target_arch = "wasm32"))]
+#[cfg(all(not(feature = "lsp"), not(target_arch = "wasm32")))]
 fn compile_json(file: &str, ci: bool) -> Result<(), Box<dyn Error>> {
   let path = Path::new(file);
   if !path.exists() {
@@ -206,7 +214,7 @@ fn compile_json(file: &str, ci: bool) -> Result<(), Box<dyn Error>> {
   Ok(())
 }
 
-#[cfg(not(target_arch = "wasm32"))]
+#[cfg(all(not(feature = "lsp"), not(target_arch = "wasm32")))]
 fn validate_command(validate: &Validate, ci: bool) -> Result<(), Box<dyn Error>> {
   #[cfg(feature = "additional-controls")]
   let enabled_features = validate
@@ -262,7 +270,11 @@ fn validate_command(validate: &Validate, ci: bool) -> Result<(), Box<dyn Error>>
   Ok(())
 }
 
-#[cfg(all(not(target_arch = "wasm32"), feature = "additional-controls"))]
+#[cfg(all(
+  not(target_arch = "wasm32"),
+  not(feature = "lsp"),
+  feature = "additional-controls"
+))]
 fn log_enabled_features(features: &[&str]) {
   let formatted = features
     .iter()
@@ -272,7 +284,7 @@ fn log_enabled_features(features: &[&str]) {
   info!("enabled features: [{}]", formatted);
 }
 
-#[cfg(not(target_arch = "wasm32"))]
+#[cfg(all(not(feature = "lsp"), not(target_arch = "wasm32")))]
 fn validate_json_files(
   cddl: &str,
   files: Option<&[String]>,
@@ -299,7 +311,7 @@ fn validate_json_files(
   Ok(())
 }
 
-#[cfg(not(target_arch = "wasm32"))]
+#[cfg(all(not(feature = "lsp"), not(target_arch = "wasm32")))]
 fn validate_cbor_files(
   cddl: &str,
   files: Option<&[String]>,
@@ -329,7 +341,7 @@ fn validate_cbor_files(
   Ok(())
 }
 
-#[cfg(not(target_arch = "wasm32"))]
+#[cfg(all(not(feature = "lsp"), not(target_arch = "wasm32")))]
 fn validate_csv_files(
   cddl: &str,
   files: Option<&[String]>,
@@ -359,7 +371,7 @@ fn validate_csv_files(
   Ok(())
 }
 
-#[cfg(not(target_arch = "wasm32"))]
+#[cfg(all(not(feature = "lsp"), not(target_arch = "wasm32")))]
 fn report_file_result<T, E: std::fmt::Display>(
   result: Result<T, E>,
   path: &Path,
@@ -379,7 +391,7 @@ fn report_file_result<T, E: std::fmt::Display>(
   Ok(())
 }
 
-#[cfg(not(target_arch = "wasm32"))]
+#[cfg(all(not(feature = "lsp"), not(target_arch = "wasm32")))]
 fn validate_stdin(
   cddl: &str,
   ci: bool,
@@ -407,7 +419,7 @@ fn validate_stdin(
   Ok(())
 }
 
-#[cfg(not(target_arch = "wasm32"))]
+#[cfg(all(not(feature = "lsp"), not(target_arch = "wasm32")))]
 fn report_stdin_result<T, E: std::fmt::Display>(
   result: Result<T, E>,
   ci: bool,
@@ -425,7 +437,7 @@ fn report_stdin_result<T, E: std::fmt::Display>(
   Ok(())
 }
 
-#[cfg(all(feature = "modules", not(target_arch = "wasm32")))]
+#[cfg(all(feature = "modules", not(feature = "lsp"), not(target_arch = "wasm32")))]
 fn resolve_modules_command(
   file: Option<&str>,
   imports: &[String],
@@ -475,7 +487,7 @@ fn resolve_modules_command(
   Ok(())
 }
 
-#[cfg(all(feature = "modules", not(target_arch = "wasm32")))]
+#[cfg(all(feature = "modules", not(feature = "lsp"), not(target_arch = "wasm32")))]
 fn module_error_message(error: ModuleError) -> &'static str {
   match error {
     ModuleError::Directive { .. } => "not a valid start rule or module directive",
@@ -486,5 +498,11 @@ fn module_error_message(error: ModuleError) -> &'static str {
     ModuleError::CircularReference { .. } => "circular module reference",
   }
 }
+#[cfg(all(feature = "lsp", not(target_arch = "wasm32")))]
+fn main() -> std::process::ExitCode {
+  eprintln!("The cddl CLI requires a build without the lsp feature.");
+  std::process::ExitCode::FAILURE
+}
+
 #[cfg(target_arch = "wasm32")]
 fn main() {}

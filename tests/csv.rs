@@ -1,6 +1,7 @@
 #![cfg(feature = "std")]
 #![cfg(feature = "csv-validate")]
 #![cfg(feature = "additional-controls")]
+#![cfg(not(feature = "lsp"))]
 #![cfg(not(target_arch = "wasm32"))]
 
 //! Integration tests for CSV validation (draft-bormann-cbor-cddl-csv-09)
