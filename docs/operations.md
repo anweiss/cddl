@@ -26,23 +26,26 @@ issue/comment outputs. CI Doctor may restore history from cache, but it does not
 publish cache entries from `workflow_run` events.
 
 Keep `safe-outputs.threat-detection.continue-on-error: false` in
-`.github/workflows/ci-doctor.md`. Regenerate the lock with gh-aw v1.4.8 and the
-matching immutable setup action pin instead of editing it:
+`.github/workflows/ci-doctor.md`. With gh-aw v1.4.8 installed, regenerate the
+lock using the repository script instead of editing it:
 
 ```sh
-# github/gh-aw-actions/setup v1.4.8
-gh aw compile ci-doctor --strict --validate --action-mode action \
-  --action-tag 77d9990c6365a3aec005be071518ac236abafce5
+python3 scripts/compile_ci_doctor.py
 ```
+
+The script pins the matching setup action and gates detector-specific downloads
+and installation on the generated scan decision. General job setup and the
+verdict and safe-output checks stay in place.
 
 The compiler preserves the existing cutoff unless `--refresh-stop-time` is
 passed. To renew the one-month window after it expires, explicitly add that
 flag. Do not remove the cutoff.
 
-A missing detector, failed installation, crashed detector or invalid verdict
-must fail the detection job and block `safe_outputs`. An explicit no-output/
-no-scan-needed result may succeed without running the detector. Do not accept
-detection job success as a verdict while enabling warning-mode error tolerance.
+When a scan is required, a missing detector, failed installation, crashed
+detector or invalid verdict must fail the detection job and block
+`safe_outputs`. An explicit no-output/no-scan-needed result skips detector
+installation. Do not accept detection job success as a verdict while enabling
+warning-mode error tolerance.
 
 After a compiler upgrade, inspect the generated job permissions and gates.
 The activation job can report setup failures as issues; the conclusion and
