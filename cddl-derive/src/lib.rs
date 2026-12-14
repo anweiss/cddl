@@ -196,6 +196,7 @@
 //! |---|---|---|
 //! | `bstr` / `bytes` | `Vec<u8>` annotated with `#[serde_as(as = "serde_with::Bytes")]` | `serde_with` (feature `macros`) |
 //! | `tdate`, `time`, `uri`, `b64url`, `b64legacy`, `regexp` | the inner type plus a CBOR tag serde helper | `ciborium` |
+//! | Flattened groups with integer literal keys | routed CBOR map entries preserving integer keys | `ciborium` |
 //! | `any` | `serde_json::Value` | `serde_json` |
 //!
 //! `bstr` needs `serde_with` because serde encodes a bare `Vec<u8>` as an array

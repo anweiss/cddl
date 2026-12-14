@@ -140,7 +140,11 @@ Distinct payload types and string literals are retained; colliding Rust variant
 names receive numeric suffixes.
 
 String literals in mixed choices serialize as strings and take precedence over
-typed alternatives when decoding. Quoted text keys using `=>` become named
+typed alternatives on untagged strings. CBOR tags in type or group choices
+are retained when testing branches; an explicitly tagged value selects an
+alternative by its tag rather than being mistaken for a bare string or
+number. Anonymous map choices have generated struct payloads, including
+their field encodings. Quoted text keys using `=>` become named
 fields; typed keys become flattened `entries` maps. Such structs decode through
 a generated map visitor that reads each value in place, so tagged values are
 kept and entries are routed to the first named field or key type that matches.
@@ -164,7 +168,7 @@ Map group inclusions are expanded into the enclosing struct's fields, retaining
 entry optionality. Optional multi-field groups with required members use a
 flattened optional helper, preserving all-or-none membership rather than making
 each member independently optional. A keyed value still stays nested. Group
-choices (`//`) become flattened untagged enums with one struct payload per alternative, rather than a
+choices (`//`) become flattened enums with one struct payload per alternative, rather than a
 struct containing all alternatives. Payloads reject unknown keys so an
 all-optional alternative cannot silently swallow another alternative's entries.
 Each choice claims only its own keys before testing alternatives, allowing sibling,

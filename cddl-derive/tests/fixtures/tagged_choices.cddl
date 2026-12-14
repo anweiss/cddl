@@ -1,0 +1,14 @@
+t = tdate / { "value": tdate }
+
+item = {
+  "a": tstr,
+  (exact-group // range-group),
+}
+
+exact-group = ( ? "when": tdate )
+range-group = ( ? "start": tdate )
+
+date-alias = tdate
+mixed = "never" / date-alias / uri
+explicit-choice = #6.37(bstr) / tstr
+text-or-tagged = tdate / tstr
