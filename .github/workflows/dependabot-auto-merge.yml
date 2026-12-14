@@ -1,20 +1,24 @@
 name: Dependabot auto-merge
 
 on:
-  pull_request_target:
+  pull_request:
+    branches: [main]
     types: [opened, reopened, ready_for_review, synchronize]
 
-permissions:
-  contents: write
-  pull-requests: write
+permissions: {}
 
 jobs:
   auto-merge:
     name: enable auto-merge
     runs-on: ubuntu-latest
     if: |
+      github.actor == 'dependabot[bot]' &&
       github.event.pull_request.user.login == 'dependabot[bot]' &&
+      github.event.pull_request.head.repo.full_name == github.repository &&
       github.event.pull_request.draft == false
+    permissions:
+      contents: write
+      pull-requests: write
 
     steps:
       - name: Fetch Dependabot metadata
