@@ -2116,6 +2116,38 @@ impl<'a> CBORValidator<'a> {
     Ok(true)
   }
 
+  fn visit_map_group_with_occurrence<T: std::fmt::Debug + 'static>(
+    &mut self,
+    occur: Option<&Occurrence<'a>>,
+    group: &Group<'a>,
+  ) -> visitor::Result<Error<T>>
+  where
+    cbor::Error<T>: From<cbor::Error<std::io::Error>>,
+  {
+    let (min, max) = occurrence_bounds(occur.map(|o| o.occur));
+    let prior_occurrence = self.state.occurrence;
+    let mut matched = 0;
+    while max.is_none_or(|max| matched < max) {
+      let checkpoint = self.clone();
+      // Repetition applies to the group as a whole, not its individual keys.
+      self.state.occurrence = None;
+      let result = self.visit_group(group);
+      self.state.occurrence = prior_occurrence;
+      result?;
+      if self.errors.len() > checkpoint.errors.len() {
+        if matched >= min {
+          *self = checkpoint;
+        }
+        break;
+      }
+      if self.claimed_map_entries.len() == checkpoint.claimed_map_entries.len() {
+        break;
+      }
+      matched += 1;
+    }
+    Ok(())
+  }
+
   fn visit_closed_group_entry<T: std::fmt::Debug + 'static>(
     &mut self,
     entry: &GroupEntry<'a>,
@@ -2124,6 +2156,14 @@ impl<'a> CBORValidator<'a> {
     cbor::Error<T>: From<cbor::Error<std::io::Error>>,
   {
     if let (GroupEntry::ValueMemberKey { ge, .. }, Value::Map(_)) = (entry, &self.cbor) {
+      if let Some(target) = MapUnwrap::from_entry(self.state.cddl, ge) {
+        let scope = target
+          .enter(&mut self.state)
+          .map_err(|reason| Error::from_validator(self, reason.to_string()))?;
+        let result = self.visit_map_group_with_occurrence(ge.occur.as_ref(), target.group);
+        scope.restore(&mut self.state);
+        return result;
+      }
       if let Some((key_type, alternatives, is_cut)) =
         choice_member_key_for_depth(&self.state, ge, map_key_depth(&self.cbor))
       {
@@ -5399,19 +5439,7 @@ where
     if !may_be_absent || !matches!(self.cbor, Value::Map(_)) {
       return walk_inline_group_entry(self, occur, g);
     }
-    // A failed group that may occur zero times takes its zero-width path:
-    // restore the complete pre-group state so its errors, claims and
-    // occurrence indicator do not leak into later members. The group's own
-    // occurrence is consumed by the group, so restore the prior one after a
-    // success as well.
-    let checkpoint = self.clone();
-    walk_inline_group_entry(self, occur, g)?;
-    if self.errors.len() > checkpoint.errors.len() {
-      *self = checkpoint;
-    } else {
-      self.state.occurrence = checkpoint.state.occurrence;
-    }
-    Ok(())
+    self.visit_map_group_with_occurrence(occur, g)
   }
 
   fn visit_memberkey(&mut self, mk: &MemberKey<'a>) -> visitor::Result<Error<T>> {

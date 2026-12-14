@@ -124,7 +124,9 @@ resolve their alternatives with the same scope, constraint, cache, and work
 rules as numeric type controllers. Expansion preflight counts bound bare group
 entries before cloning their replacements.
 Alternate-only groups obtain their generic parameters from the available
-definitions. Same-value generic unwraps use guarded instantiation and preserve
+definitions. An unkeyed map unwrap contributes its group's entries to the
+enclosing map; that map accounts for both ordinary and unwrapped members.
+Same-value generic unwraps use guarded instantiation and preserve
 active markers/work. Actual tagged-payload children inherit numeric work while
 resetting ordinary recursion/negative scopes at a distinct payload location.
 

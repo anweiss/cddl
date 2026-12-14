@@ -74,7 +74,9 @@ fn valid_time_integer(seconds: i128) -> bool {
 }
 
 fn valid_time_float(seconds: f64) -> bool {
-  seconds.is_finite() && jiff::Timestamp::from_millisecond((seconds * 1000.0) as i64).is_ok()
+  // Inclusive bounds on the decoded f64; decimals that round onto a bound pass.
+  (jiff::Timestamp::MIN.as_second() as f64..=jiff::Timestamp::MAX.as_second() as f64)
+    .contains(&seconds)
 }
 
 fn valid_tdate_prefix(bytes: &[u8]) -> bool {
@@ -118,11 +120,22 @@ fn valid_tdate(value: &str) -> bool {
     return false;
   }
   if fraction_digits > 9 {
-    let truncated = format!("{}{}", &value[..29], &value[20 + fraction_digits..]);
-    truncated.parse::<jiff::Timestamp>().is_ok()
+    valid_truncated_tdate(value, fraction_digits)
   } else {
     value.parse::<jiff::Timestamp>().is_ok()
   }
+}
+
+// jiff only parses nanosecond precision, so extra fractional digits are
+// truncated; nonzero discarded digits at the maximum would exceed the range.
+fn valid_truncated_tdate(value: &str, fraction_digits: usize) -> bool {
+  let discarded_nonzero = value.as_bytes()[29..20 + fraction_digits]
+    .iter()
+    .any(|b| *b != b'0');
+  let truncated = format!("{}{}", &value[..29], &value[20 + fraction_digits..]);
+  truncated
+    .parse::<jiff::Timestamp>()
+    .is_ok_and(|timestamp| !(discarded_nonzero && timestamp == jiff::Timestamp::MAX))
 }
 
 /// Generic rule representation used during validation.
@@ -701,6 +714,111 @@ pub fn unwrap_rule_from_ident<'a>(cddl: &'a CDDL, ident: &Identifier) -> Option<
     }
     _ => None,
   })
+}
+
+#[cfg(any(feature = "json", feature = "cbor"))]
+struct MapUnwrap<'a, 'e> {
+  rule: &'a Rule<'a>,
+  name: &'a Identifier<'a>,
+  group: &'a Group<'a>,
+  args: Option<&'e GenericArgs<'a>>,
+}
+
+#[cfg(any(feature = "json", feature = "cbor"))]
+struct MapUnwrapScope<'a> {
+  marker: String,
+  eval: Option<&'a str>,
+  bindings: Option<Vec<GenericRule<'a>>>,
+}
+
+#[cfg(any(feature = "json", feature = "cbor"))]
+impl<'a, 'e> MapUnwrap<'a, 'e> {
+  fn from_entry(cddl: &'a CDDL<'a>, entry: &'e ValueMemberKeyEntry<'a>) -> Option<Self> {
+    let [choice] = entry.entry_type.type_choices.as_slice() else {
+      return None;
+    };
+    if entry.member_key.is_some() || choice.type1.operator.is_some() {
+      return None;
+    }
+    let Type2::Unwrap {
+      ident,
+      generic_args,
+      ..
+    } = &choice.type1.type2
+    else {
+      return None;
+    };
+    let mut name = ident;
+    let mut visited = HashSet::new();
+    while visited.insert(qualified_ident_key(name)) {
+      let rule = rule_from_ident(cddl, name)?;
+      let Rule::Type { rule: target, .. } = rule else {
+        return None;
+      };
+      let [choice] = target.value.type_choices.as_slice() else {
+        return None;
+      };
+      if choice.type1.operator.is_some() {
+        return None;
+      }
+      match &choice.type1.type2 {
+        Type2::Map { group, .. } => {
+          return Some(Self {
+            rule,
+            name: &target.name,
+            group,
+            args: generic_args.as_ref(),
+          });
+        }
+        Type2::Typename {
+          ident,
+          generic_args: None,
+          ..
+        } if generic_args.is_none() => name = ident,
+        _ => return None,
+      }
+    }
+    None
+  }
+
+  fn enter(&self, state: &mut ValidationState<'a>) -> Result<MapUnwrapScope<'a>, &'static str> {
+    let marker = format!(
+      "#map-unwrap\0{}\0{}",
+      qualified_ident_key(self.name),
+      state.data_location
+    );
+    if state.visited_rules.contains(&marker) {
+      return Err("recursive map unwrap at the same map");
+    }
+    let mut scope = MapUnwrapScope {
+      marker,
+      eval: state.eval_generic_rule,
+      bindings: None,
+    };
+    if let Some(args) = self.args {
+      let args = resolved_generic_args(state, args)
+        .map_err(|()| "generic argument resolution limit exceeded")?;
+      let params = generic_params_from_rule(self.rule).ok_or("map unwrap target is not generic")?;
+      scope.bindings = Some(state.generic_rules.clone());
+      let name = self.name.ident;
+      state.generic_rules.retain(|binding| binding.name != name);
+      state.generic_rules.push(GenericRule { name, params, args });
+      state.eval_generic_rule = Some(name);
+    }
+    state.visited_rules.insert(scope.marker.clone());
+    Ok(scope)
+  }
+}
+
+#[cfg(any(feature = "json", feature = "cbor"))]
+impl<'a> MapUnwrapScope<'a> {
+  fn restore(self, state: &mut ValidationState<'a>) {
+    state.visited_rules.remove(&self.marker);
+    state.eval_generic_rule = self.eval;
+    if let Some(bindings) = self.bindings {
+      state.generic_rules = bindings;
+    }
+  }
 }
 
 /// Find non-group choice alternate rule from a given identifier

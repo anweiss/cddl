@@ -1054,6 +1054,15 @@ impl<'a> JSONValidator<'a> {
 
   fn visit_closed_group_entry(&mut self, entry: &GroupEntry<'a>) -> visitor::Result<Error> {
     if let (GroupEntry::ValueMemberKey { ge, .. }, Value::Object(_)) = (entry, self.json.as_ref()) {
+      if let Some(target) = MapUnwrap::from_entry(self.state.cddl, ge) {
+        let _depth = self.enter_map_rule()?;
+        let scope = target
+          .enter(&mut self.state)
+          .map_err(|reason| Error::from_validator(self, reason.to_string()))?;
+        let result = self.visit_inline_group_entry(ge.occur.as_ref(), target.group);
+        scope.restore(&mut self.state);
+        return result;
+      }
       if let Some((key_type, alternatives, is_cut)) = choice_member_key(&self.state, ge) {
         return self.visit_choice_key_entry(ge, key_type, &alternatives, is_cut);
       }
@@ -4541,7 +4550,7 @@ impl<'a> Visitor<'a, '_, Error> for JSONValidator<'a> {
 
             return Ok(());
           } else if let Some(n) = n.as_f64() {
-            // truncates fractional milliseconds when validating
+            // bounds apply to the decoded f64
             if !super::valid_time_float(n) {
               self.add_error(format!(
                 "expected time data type, invalid UNIX timestamp {}",
