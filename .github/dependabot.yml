@@ -12,6 +12,11 @@ updates:
       interval: 'weekly'
     cooldown:
       default-days: 7
+    groups:
+      vitest:
+        patterns:
+          - 'vitest'
+          - '@vitest/*'
   - package-ecosystem: 'npm'
     directory: '/www'
     schedule:
