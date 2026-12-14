@@ -25,8 +25,16 @@ fork. The agent job has read-only repository permissions. Separate jobs apply
 issue/comment outputs and maintain cache memory.
 
 Keep `safe-outputs.threat-detection.continue-on-error: false` in
-`.github/workflows/ci-doctor.md`. Regenerate the lock with gh-aw v1.0.1 instead
-of editing it. The generated detector installation and conclusion steps must
+`.github/workflows/ci-doctor.md`. Regenerate the lock with gh-aw v1.0.1 and the
+immutable setup action pin instead of editing it:
+
+```sh
+# github/gh-aw-actions/setup v1.4.8
+gh aw compile ci-doctor --strict --validate --action-mode action \
+  --action-tag 77d9990c6365a3aec005be071518ac236abafce5
+```
+
+The generated detector installation and conclusion steps must
 not tolerate failure. A missing detector, failed installation, crashed
 detector or invalid verdict must fail the detection job, blocking both
 `safe_outputs` and `update_cache_memory`. An explicit no-output/no-scan-needed
