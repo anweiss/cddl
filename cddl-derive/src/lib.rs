@@ -196,8 +196,12 @@
 //! |---|---|---|
 //! | `bstr` / `bytes` | `Vec<u8>` annotated with `#[serde_as(as = "serde_with::Bytes")]` | `serde_with` (feature `macros`) |
 //! | `tdate`, `time`, `uri`, `b64url`, `b64legacy`, `regexp` | the inner type plus a CBOR tag serde helper | `ciborium` |
-//! | Flattened groups with integer literal keys | routed CBOR map entries preserving integer keys | `ciborium` |
+//! | Choices with anonymous map alternatives | typed map payloads and CBOR choice buffering | `ciborium` |
+//! | Optional groups or group choices with integer literal keys | routed CBOR map entries preserving integer keys | `ciborium` |
 //! | `any` | `serde_json::Value` | `serde_json` |
+//!
+//! Generated CBOR paths require `ciborium` at compile time, even in
+//! applications that only use JSON.
 //!
 //! `bstr` needs `serde_with` because serde encodes a bare `Vec<u8>` as an array
 //! of integers rather than as a CBOR byte string (major type 2). See
