@@ -1236,6 +1236,22 @@ impl<'a> MapUnwrapExpansion<'a> {
     };
     self.remaining = remaining;
     self.visited.insert(key, depth);
+    if args.is_empty() && name.socket.is_none() {
+      if let Some(type2) = crate::ast::tag_from_token(&lookup_ident(name.ident)) {
+        self.pending.push((
+          Cow::Owned(Type1 {
+            type2,
+            operator: None,
+            #[cfg(feature = "ast-span")]
+            span: name.span,
+            #[cfg(feature = "ast-comments")]
+            comments_after_type: None,
+          }),
+          depth,
+        ));
+        return Ok(());
+      }
+    }
     for rule in cddl.rules.iter().rev() {
       let Rule::Type { rule: ty, .. } = rule else {
         continue;

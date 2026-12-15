@@ -288,6 +288,22 @@ fn bound_unwrap_keeps_named_and_tagged_arms_in_value_and_sequence_positions() {
 }
 
 #[test]
+fn generic_unwrap_keeps_prelude_tag_payloads() {
+  for operand in ["tdate", "date-tag", "explicit-date-tag"] {
+    let rules = "date-tag = tdate\nexplicit-date-tag = #6.0(tstr)";
+    let schema = format!("r = box<([int] / {operand})>\nbox<T> = ~T\n{rules}");
+    check(&schema, r#""plain payload""#, true);
+    check(&schema, "[1]", true);
+    check(&schema, "false", false);
+
+    let sequence = schema.replace("box<T> = ~T", "box<T> = [~T, bool]");
+    check(&sequence, r#"["plain payload",true]"#, true);
+    check(&sequence, "[1,true]", true);
+    check(&sequence, "[false,true]", false);
+  }
+}
+
+#[test]
 fn bound_tag_unwrap_validates_the_payload() {
   for (operand, bare, tagged) in [
     ("#6.100(int)", &[1][..], &[0xd8, 100, 1][..]),
