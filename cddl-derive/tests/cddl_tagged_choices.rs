@@ -338,3 +338,63 @@ fn buffered_choice_budget_is_shared_by_nested_attempts_and_resets() {
   assert!(fresh.charge(&value).is_ok());
   assert!(!fresh.exhausted());
 }
+
+#[test]
+fn positional_choice_adapters_compile_and_preserve_wire_values() {
+  let pair = Value::Array(vec![date(), Value::Integer(3u8.into())]);
+  assert!(matches!(
+    round_trip::<PairOrText>(&pair),
+    PairOrText::TaggedPair(_)
+  ));
+  let array = Value::Array(vec![
+    Value::Integer(3u8.into()),
+    Value::Text("sample".into()),
+  ]);
+  round_trip::<TaggedOrBareArray>(&array);
+}
+
+#[test]
+fn nested_native_integer_choice_precedes_float_coercion() {
+  let integer = Value::Integer(9_007_199_254_740_993u64.into());
+  assert!(matches!(
+    round_trip::<NumberChoice>(&integer),
+    NumberChoice::EpochOrUint(EpochOrUint::Uint(9_007_199_254_740_993))
+  ));
+  let float = Value::Float(1.25);
+  assert!(matches!(
+    round_trip::<NumberChoice>(&float),
+    NumberChoice::Float(_)
+  ));
+  let bare = Value::Text(DATE.into());
+  assert!(matches!(
+    round_trip::<NestedBareChoice>(&bare),
+    NestedBareChoice::TextOrTagged(TextOrTagged::Tstr(_))
+  ));
+}
+
+#[test]
+fn other_variant_is_a_fallback_after_the_schema() {
+  #[cddl(
+    path = "tests/fixtures/tagged_choices.cddl",
+    rule = "legacy-date-or-int",
+    other_variant = true
+  )]
+  struct WithOther;
+
+  let bare = Value::Text(DATE.into());
+  let value: WithOther = ciborium::from_reader(to_cbor(&bare).as_slice()).unwrap();
+  assert!(matches!(value, WithOther::Tdate(_)));
+}
+
+#[test]
+fn map_key_dispatch_keeps_bare_text_and_its_tagged_counterpart_distinct() {
+  let bare = (Value::Text(DATE.into()), Value::Integer(2u8.into()));
+  let tagged = (date(), Value::Integer(3u8.into()));
+  let wire = Value::Map(vec![bare.clone(), tagged.clone()]);
+  let value: OrderedKeyMap = ciborium::from_reader(to_cbor(&wire).as_slice()).unwrap();
+  let Value::Map(actual) = ciborium::from_reader(to_cbor(&value).as_slice()).unwrap() else {
+    panic!("expected a map");
+  };
+  assert_eq!(actual.len(), 2);
+  assert!(actual.contains(&bare) && actual.contains(&tagged));
+}

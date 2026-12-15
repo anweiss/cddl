@@ -3079,6 +3079,33 @@ fn render_tag_helpers(
 
       pub(super) struct CborChoiceBudget;
 
+      #[allow(dead_code)]
+      pub(super) fn same_choice_wire<T: serde::Serialize>(
+          value: &ciborium::Value,
+          candidate: &T,
+          has_outer_tag: bool,
+      ) -> bool {
+          use ciborium::Value;
+          if !has_outer_tag && matches!(value, Value::Array(_) | Value::Map(_)) {
+              return true;
+          }
+          let Ok(serialized) = Value::serialized(candidate) else {
+              return false;
+          };
+          let (mut original, mut actual) = (value, &serialized);
+          while let (Value::Tag(a, inner_a), Value::Tag(b, inner_b)) = (original, actual) {
+              if a != b {
+                  return false;
+              }
+              (original, actual) = (inner_a, inner_b);
+          }
+          match (original, actual) {
+              (Value::Array(_), Value::Array(_)) | (Value::Map(_), Value::Map(_)) => true,
+              (Value::Float(a), Value::Float(b)) => a.to_bits() == b.to_bits(),
+              _ => original == actual,
+          }
+      }
+
       impl CborChoiceBudget {
           pub(super) fn enter() -> Result<Self, &'static str> {
               CBOR_CHOICES.with(|state| {
@@ -4253,7 +4280,7 @@ fn render_flatten_key_wrapper(
   writeln!(output, "        #[serde_with::serde_as]")?;
   writeln!(
     output,
-    "        #[derive(serde::Deserialize)]\n        #[serde(transparent)]"
+    "        #[derive(serde::Deserialize, serde::Serialize)]\n        #[serde(transparent)]"
   )?;
   writeln!(output, "        struct __CddlKeyEntry{}(", index)?;
   writeln!(
@@ -4331,15 +4358,11 @@ fn render_flatten_keys(
   let mut variants = Vec::new();
   for (i, field) in fields.iter().enumerate() {
     if field.integer_key.is_some() {
-      variants.push((
-        format!("Literal{i}"),
-        format!("__CddlLiteralKey{i}"),
-        WireTags::default(),
-      ));
+      variants.push((format!("Literal{i}"), format!("__CddlLiteralKey{i}"), None));
     }
   }
   if named {
-    variants.push(("Field".into(), "__CddlField".into(), WireTags::default()));
+    variants.push(("Field".into(), "__CddlField".into(), None));
   }
   for (i, key) in keys.iter().enumerate() {
     let Some((key_type, key_spec)) = key else {
@@ -4354,7 +4377,7 @@ fn render_flatten_keys(
     wire
       .tags
       .extend(flatten_key_encoding(&fields[i]).and_then(Encoding::wire_tag));
-    variants.push((format!("Entries{i}"), ty, wire));
+    variants.push((format!("Entries{i}"), ty, Some(wire)));
   }
   writeln!(
     output,
@@ -4364,7 +4387,9 @@ fn render_flatten_keys(
     writeln!(output, "            {name}({ty}),")?;
   }
   writeln!(output, "        }}")?;
-  let wire_keys = variants.iter().any(|(_, _, wire)| !wire.is_plain())
+  let wire_keys = variants
+    .iter()
+    .any(|(_, _, wire)| wire.as_ref().is_some_and(|wire| !wire.is_plain()))
     || fields.iter().any(flatten_key_preserves_contents);
   if wire_keys {
     render_wire_keys(output, &variants)?;
@@ -4404,10 +4429,9 @@ fn flatten_key_encoding(field: &RustField) -> Option<&Encoding> {
   args.first()?.as_ref()
 }
 
-fn render_wire_keys(
-  output: &mut String,
-  variants: &[(String, String, WireTags)],
-) -> Result<(), CodegenError> {
+type MapKeyVariant = (String, String, Option<WireTags>);
+
+fn render_wire_keys(output: &mut String, variants: &[MapKeyVariant]) -> Result<(), CodegenError> {
   output.push_str(
     r#"
         struct __CddlWireKey(__CddlKey);
@@ -4417,14 +4441,57 @@ fn render_wire_keys(
                     return <__CddlKey as serde::Deserialize>::deserialize(d).map(Self);
                 }
                 let key = <ciborium::Value as serde::Deserialize>::deserialize(d)?;
-                let tag = match &key { ciborium::Value::Tag(tag, _) => Some(*tag), _ => None };
 "#,
   );
   let mut ordered: Vec<_> = variants.iter().collect();
-  ordered.sort_by_key(|(_, _, wire)| (wire.any, !wire.tags.is_empty()));
+  ordered.sort_by_key(|(_, _, wire)| wire.as_ref().is_some_and(|wire| wire.any));
+  if ordered
+    .iter()
+    .any(|(_, _, wire)| wire.as_ref().is_none_or(|wire| !wire.any))
+  {
+    writeln!(output, "                let tag = match &key {{ ciborium::Value::Tag(tag, _) => Some(*tag), _ => None }};")?;
+  }
+  let has_fallback = ordered
+    .iter()
+    .any(|(_, _, wire)| wire.as_ref().is_some_and(|wire| !wire.any));
+  if has_fallback {
+    writeln!(output, "                let mut fallback = None;")?;
+  }
   for (name, ty, wire) in ordered {
-    let guard = wire.guard("tag", true);
-    writeln!(output, "                if {guard} {{ if let Ok(v) = key.deserialized::<{ty}>() {{ return Ok(Self(__CddlKey::{name}(v))); }} }}")?;
+    let guard = wire
+      .as_ref()
+      .map_or_else(|| "tag.is_none()".into(), |wire| wire.guard("tag", true));
+    writeln!(
+      output,
+      "                if {guard} {{ if let Ok(v) = key.deserialized::<{ty}>() {{"
+    )?;
+    if wire.as_ref().is_some_and(|wire| !wire.any) {
+      writeln!(output, "                    let native = ciborium::Value::serialized(&v).is_ok_and(|actual| actual == key);")?;
+      writeln!(
+        output,
+        "                    let candidate = Self(__CddlKey::{name}(v));"
+      )?;
+      writeln!(
+        output,
+        "                    if native {{ return Ok(candidate); }}"
+      )?;
+      writeln!(
+        output,
+        "                    if fallback.is_none() {{ fallback = Some(candidate); }}"
+      )?;
+    } else {
+      writeln!(
+        output,
+        "                    return Ok(Self(__CddlKey::{name}(v)));"
+      )?;
+    }
+    writeln!(output, "                }} }}")?;
+  }
+  if has_fallback {
+    writeln!(
+      output,
+      "                if let Some(key) = fallback {{ return Ok(key); }}"
+    )?;
   }
   output.push_str(
     r#"
@@ -4739,7 +4806,9 @@ fn render_cbor_choice_body(
   variants: &[RustEnumVariant],
   group_choice: bool,
   tag_mod: &str,
+  synthesized_other: bool,
 ) -> Result<(), CodegenError> {
+  let variants = &variants[..variants.len() - usize::from(synthesized_other)];
   let has_tagged_branch = variants
     .iter()
     .any(|variant| choice_wire_tag(variant).is_some() || !variant.wire_tags.is_plain());
@@ -4756,15 +4825,10 @@ fn render_cbor_choice_body(
       )
     })
     .collect();
-  // For bare CBOR values prefer a schema alternative that does not need a
-  // tag. Only use the permissive tagged decoder if none of those match.
-  ordered.sort_by_key(|(_, variant, _)| {
-    (
-      variant.wire_tags.any,
-      choice_wire_tag(variant).is_some(),
-      !variant.wire_tags.is_plain(),
-    )
-  });
+  ordered.sort_by_key(|(_, variant, _)| variant.wire_tags.any);
+  let has_fallback = ordered
+    .iter()
+    .any(|(_, variant, _)| checks_native_choice(variant));
   writeln!(
     output,
     "        if !d.is_human_readable() {{
@@ -4781,12 +4845,15 @@ fn render_cbor_choice_body(
       "            let wire_tag = match &value {{ ciborium::Value::Tag(tag, _) => Some(*tag), _ => None }};"
     )?;
   }
+  if has_fallback {
+    writeln!(output, "            let mut fallback = None;")?;
+  }
   for variant in variants.iter().filter(|v| is_string_literal_variant(v)) {
     writeln!(output, "            if matches!(&value, ciborium::Value::Text(s) if s == {:?}) {{ return Ok(Self::{}); }}", variant.rename.as_ref().unwrap(), variant.name)?;
   }
   for (i, variant, guard) in ordered {
     if let Some(inner) = variant.payload_type() {
-      render_cbor_payload_arm(output, i, variant, inner, &guard, allow_bare_tagged)?;
+      render_cbor_payload_arm(output, i, variant, inner, &guard, tag_mod)?;
     } else {
       writeln!(
         output,
@@ -4794,6 +4861,15 @@ fn render_cbor_choice_body(
         variant.name
       )?;
     }
+  }
+  if has_fallback {
+    writeln!(
+      output,
+      "            if let Some(value) = fallback {{ return Ok(value); }}"
+    )?;
+  }
+  if synthesized_other {
+    writeln!(output, "            if let ciborium::Value::Text(other) = value {{ return Ok(Self::Other(other)); }}")?;
   }
   writeln!(
     output,
@@ -4807,13 +4883,17 @@ fn render_cbor_choice_body(
   Ok(())
 }
 
+fn checks_native_choice(variant: &RustEnumVariant) -> bool {
+  variant.inner_type.is_some() && !variant.wire_tags.any
+}
+
 fn render_cbor_payload_arm(
   output: &mut String,
   index: usize,
   variant: &RustEnumVariant,
   inner: String,
   guard: &str,
-  allow_bare_tagged: bool,
+  tag_mod: &str,
 ) -> Result<(), CodegenError> {
   let encoded = variant.encoding.is_some();
   let ty = if encoded {
@@ -4821,20 +4901,23 @@ fn render_cbor_payload_arm(
   } else {
     inner
   };
-  let borrowed = if encoded { "&v.0" } else { "&v" };
   let payload = variant.decoded_payload();
   writeln!(
     output,
     "            if {guard} {{ if let Ok(v) = value.deserialized::<{ty}>() {{"
   )?;
-  if !allow_bare_tagged
-    && variant.wire_tags.bare
-    && !variant.wire_tags.tags.is_empty()
-    && choice_wire_tag(variant).is_none()
-  {
-    // A nested choice's permissive legacy decoder can still add a tag if
-    // none of its genuinely bare alternatives matched.
-    writeln!(output, "                if matches!(&value, ciborium::Value::Tag(..)) || ciborium::Value::serialized({borrowed}).is_ok_and(|decoded| !matches!(decoded, ciborium::Value::Tag(..))) {{ return Ok(Self::{}({payload})); }}", variant.name)?;
+  if checks_native_choice(variant) {
+    let has_outer_tag = !variant.wire_tags.tags.is_empty() || choice_wire_tag(variant).is_some();
+    writeln!(
+      output,
+      "                let candidate = Self::{}({payload});",
+      variant.name
+    )?;
+    writeln!(output, "                if {tag_mod}::same_choice_wire(&value, &candidate, {has_outer_tag}) {{ return Ok(candidate); }}")?;
+    writeln!(
+      output,
+      "                if fallback.is_none() {{ fallback = Some(candidate); }}"
+    )?;
   } else {
     writeln!(
       output,
@@ -4952,7 +5035,8 @@ fn render_mixed_enum(
   wire: Option<(&str, bool)>,
 ) -> Result<(), CodegenError> {
   let mut variants = variants.to_vec();
-  if opts.other_variant && !variants.iter().any(|v| v.name == "Other") {
+  let synthesized_other = opts.other_variant && !variants.iter().any(|v| v.name == "Other");
+  if synthesized_other {
     variants.push(RustEnumVariant {
       name: "Other".into(),
       inner_type: Some("String".into()),
@@ -4979,7 +5063,7 @@ fn render_mixed_enum(
   }
   writeln!(output, "}}")?;
   render_mixed_enum_serialize(output, name, &variants, wire.map(|(tag_mod, _)| tag_mod))?;
-  render_mixed_enum_deserialize(output, name, &variants, wire)
+  render_mixed_enum_deserialize(output, name, &variants, wire, synthesized_other)
 }
 
 fn render_mixed_enum_serialize(
@@ -5001,7 +5085,10 @@ fn render_mixed_enum_serialize(
           format!("{tag_mod}::{}::serialize", tag.ident.replace('-', "_"))
         }
         (Some(tag_mod), Some(encoding)) => {
-          format!("serde_with::As::<{}>::serialize", encoding.spec(tag_mod))
+          format!(
+            "serde_with::As::<{}>::serialize",
+            encoding.spec_with_default(tag_mod, "serde_with::Same")
+          )
         }
         _ => "serde::Serialize::serialize".into(),
       };
@@ -5085,6 +5172,7 @@ fn render_mixed_enum_deserialize(
   name: &str,
   variants: &[RustEnumVariant],
   wire: Option<(&str, bool)>,
+  synthesized_other: bool,
 ) -> Result<(), CodegenError> {
   writeln!(output, "impl<'de> serde::Deserialize<'de> for {} {{", name)?;
   writeln!(
@@ -5093,7 +5181,7 @@ fn render_mixed_enum_deserialize(
   )?;
   if let Some((tag_mod, group_choice)) = wire {
     render_choice_encoding_wrappers(output, variants, tag_mod)?;
-    render_cbor_choice_body(output, variants, group_choice, tag_mod)?;
+    render_cbor_choice_body(output, variants, group_choice, tag_mod, synthesized_other)?;
   }
   render_mixed_choice_proxy(output, variants)?;
   render_mixed_enum_decode_arms(output, variants)?;

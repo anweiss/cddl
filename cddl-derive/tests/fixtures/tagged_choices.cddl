@@ -43,3 +43,13 @@ date-or-int = tdate / int
 number-or-any = date-or-int / any
 nullable-or-any = (tdate / null) / any
 literal-or-any = "auto" / any
+
+tagged-pair = [tdate, uint]
+pair-or-text = tagged-pair / tstr
+epoch-or-uint = time / uint
+number-choice = float / epoch-or-uint
+nested-bare-choice = date-or-int / text-or-tagged
+legacy-date-or-int = tdate / int
+ordered-key-map = { * tdate => int, * text-or-tagged => int }
+bare-pair = [uint, tstr]
+tagged-or-bare-array = #6.100(bare-pair) / bare-pair
