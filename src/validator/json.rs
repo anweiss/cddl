@@ -414,6 +414,7 @@ struct MapChoiceSearch {
   decisions_suppressed: bool,
   // Like widths, decision provenance survives optional rollback.
   has_unsuppressed_decision: bool,
+  unwrap_diagnostics: MapUnwrapDiagnostics,
 }
 
 const MAX_ADDITIONAL_MAP_REPLAYS: usize = 4096;
@@ -455,6 +456,7 @@ struct MapReplayBudget {
   limit: usize,
   remaining: AtomicUsize,
   unwrap_limit: OnceLock<&'static str>,
+  unwrap_work: MapUnwrapWork,
   #[cfg(test)]
   generic_input_copies: AtomicUsize,
 }
@@ -465,6 +467,7 @@ impl MapReplayBudget {
       limit,
       remaining: AtomicUsize::new(limit),
       unwrap_limit: OnceLock::new(),
+      unwrap_work: MapUnwrapWork::default(),
       #[cfg(test)]
       generic_input_copies: AtomicUsize::new(0),
     }
@@ -1056,8 +1059,9 @@ impl<'a> JSONValidator<'a> {
 
   fn visit_closed_group_entry(&mut self, entry: &GroupEntry<'a>) -> visitor::Result<Error> {
     if let (GroupEntry::ValueMemberKey { ge, .. }, Value::Object(_)) = (entry, self.json.as_ref()) {
-      if let Some(target) = MapUnwrap::from_entry(&self.state, ge)
-        .map_err(|reason| Error::from_validator(self, reason.into()))?
+      if let Some(target) =
+        MapUnwrap::from_entry(&self.state, ge, &self.map_replay_budget.unwrap_work)
+          .map_err(|reason| Error::from_validator(self, reason.into()))?
       {
         return self.visit_map_unwrap(&target, ge.occur.as_ref());
       }
@@ -1702,7 +1706,14 @@ impl<'a> JSONValidator<'a> {
       }
       let has_next = {
         let mut search = search.lock().expect("map choice search lock");
-        search.advance()
+        if search.advance() {
+          true
+        } else {
+          for reason in search.unwrap_diagnostics.unresolved() {
+            self.add_error(reason.into());
+          }
+          false
+        }
       };
       if !has_next {
         self.errors.extend(choice_errors);
@@ -1819,13 +1830,10 @@ impl<'a> JSONValidator<'a> {
     {
       return Ok(());
     }
-    if let Some(reason) = target.limit {
-      let _ = self.map_replay_budget.unwrap_limit.set(reason);
-      if target.group.is_none() && min != 0 {
+    let Some(group) = target.group.as_deref() else {
+      if let Some(reason) = target.limit.filter(|_| min != 0) {
         self.add_error(reason.into());
       }
-    }
-    let Some(group) = target.group.as_deref() else {
       return Ok(());
     };
     let marker = target.recursion_marker(&self.state, claimed);
@@ -1852,8 +1860,24 @@ impl<'a> JSONValidator<'a> {
       return Ok(());
     }
     let _depth = self.enter_map_rule()?;
-    let scope = MapUnwrap::enter(&mut self.state, marker);
-    let result = self.visit_map_group_repetitions(min, max, |v| v.visit_group(group));
+    let scope = MapUnwrap::enter(&mut self.state, marker.clone());
+    let result = self.visit_map_group_repetitions(min, max, |v| {
+      let before = v.errors.len();
+      v.visit_group(group)?;
+      if let Some(reason) = target.limit {
+        let matched = v.errors.len() == before;
+        if let Some(search) = &v.map_choice_search {
+          search
+            .lock()
+            .expect("map choice search lock")
+            .unwrap_diagnostics
+            .record(&marker, reason, matched);
+        } else if !matched {
+          v.add_error(reason.into());
+        }
+      }
+      Ok(())
+    });
     scope.restore(&mut self.state);
     result
   }
@@ -2901,17 +2925,26 @@ impl<'a> JSONValidator<'a> {
         // change this)
         if let Some((ident, args)) = unwrap_operand(&ge.entry_type) {
           if let Some(operand) = inline_unwrap_operand(ident, args) {
-            if let Some(target) = MapUnwrap::from_inline_sequence(&self.state, ident, operand)
-              .map_err(|reason| Error::from_validator(self, reason.into()))?
+            if let Some(target) = MapUnwrap::from_inline_sequence(
+              &self.state,
+              ident,
+              operand,
+              &self.map_replay_budget.unwrap_work,
+            )
+            .map_err(|reason| Error::from_validator(self, reason.into()))?
             {
-              if let Some(reason) = target.limit {
-                let _ = self.map_replay_budget.unwrap_limit.set(reason);
-              }
+              let limit = target.limit;
               let Some((group, scope)) = target.enter_sequence(&mut self.state, cursor) else {
+                if let Some(reason) = limit {
+                  let _ = self.map_replay_budget.unwrap_limit.set(reason);
+                }
                 return Ok(None);
               };
               let result = self.seq_match_group(&group, elems, cursor, ctx);
               scope.restore(&mut self.state);
+              if let Some(reason) = limit.filter(|_| matches!(result, Ok(None))) {
+                let _ = self.map_replay_budget.unwrap_limit.set(reason);
+              }
               return result;
             }
           } else if let Some(rule) = unwrap_sequence_rule(self.state.cddl, ident) {
@@ -3119,7 +3152,7 @@ impl<'a> Validator<'a, '_, Error> for JSONValidator<'a> {
 
     if !self.errors.is_empty() {
       if let Some(reason) = self.map_replay_budget.unwrap_limit.get() {
-        return Err(Error::from_validator(self, (*reason).into()));
+        self.add_error((*reason).into());
       }
       return Err(Error::Validation(self.errors.clone()));
     }

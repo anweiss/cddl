@@ -36,6 +36,7 @@ const MAX_MAP_UNWRAP_REPLAYS: usize = 4096;
 struct MapUnwrapBudget {
   remaining: AtomicUsize,
   limit: OnceLock<&'static str>,
+  work: MapUnwrapWork,
 }
 
 impl Default for MapUnwrapBudget {
@@ -43,6 +44,7 @@ impl Default for MapUnwrapBudget {
     Self {
       remaining: AtomicUsize::new(MAX_MAP_UNWRAP_REPLAYS),
       limit: OnceLock::new(),
+      work: MapUnwrapWork::default(),
     }
   }
 }
@@ -53,6 +55,7 @@ struct MapUnwrapChoices {
   widths: Vec<usize>,
   suppressed: bool,
   saw_unwrap: bool,
+  unwrap_diagnostics: MapUnwrapDiagnostics,
 }
 
 impl MapUnwrapChoices {
@@ -2274,13 +2277,10 @@ impl<'a> CBORValidator<'a> {
     {
       return Ok(());
     }
-    if let Some(reason) = target.limit {
-      let _ = self.map_unwrap_budget.limit.set(reason);
-      if target.group.is_none() && min != 0 {
+    let Some(group) = target.group.as_deref() else {
+      if let Some(reason) = target.limit.filter(|_| min != 0) {
         self.add_error(reason.into());
       }
-    }
-    let Some(group) = target.group.as_deref() else {
       return Ok(());
     };
     let marker = target.recursion_marker(&self.state, claimed);
@@ -2303,8 +2303,24 @@ impl<'a> CBORValidator<'a> {
       self.add_error(MAP_UNWRAP_DEPTH_ERROR.into());
       return Ok(());
     }
-    let scope = MapUnwrap::enter(&mut self.state, marker);
-    let result = self.visit_map_group_with_occurrence(min, max, |v| v.visit_group(group));
+    let scope = MapUnwrap::enter(&mut self.state, marker.clone());
+    let result = self.visit_map_group_with_occurrence(min, max, |v| {
+      let before = v.errors.len();
+      v.visit_group(group)?;
+      if let Some(reason) = target.limit {
+        let matched = v.errors.len() == before;
+        if let Some(search) = &v.map_unwrap_choices {
+          search
+            .lock()
+            .expect("map unwrap choices lock")
+            .unwrap_diagnostics
+            .record(&marker, reason, matched);
+        } else if !matched {
+          v.add_error(reason.into());
+        }
+      }
+      Ok(())
+    });
     scope.restore(&mut self.state);
     result
   }
@@ -2317,7 +2333,7 @@ impl<'a> CBORValidator<'a> {
     cbor::Error<T>: From<cbor::Error<std::io::Error>>,
   {
     if let (GroupEntry::ValueMemberKey { ge, .. }, Value::Map(_)) = (entry, &self.cbor) {
-      if let Some(target) = MapUnwrap::from_entry(&self.state, ge)
+      if let Some(target) = MapUnwrap::from_entry(&self.state, ge, &self.map_unwrap_budget.work)
         .map_err(|reason| Error::from_validator(self, reason.into()))?
       {
         return self.visit_map_unwrap(&target, ge.occur.as_ref());
@@ -2601,17 +2617,26 @@ impl<'a> CBORValidator<'a> {
         // change this)
         if let Some((ident, args)) = unwrap_operand(&ge.entry_type) {
           if let Some(operand) = inline_unwrap_operand(ident, args) {
-            if let Some(target) = MapUnwrap::from_inline_sequence(&self.state, ident, operand)
-              .map_err(|reason| Error::from_validator(self, reason.into()))?
+            if let Some(target) = MapUnwrap::from_inline_sequence(
+              &self.state,
+              ident,
+              operand,
+              &self.map_unwrap_budget.work,
+            )
+            .map_err(|reason| Error::from_validator(self, reason.into()))?
             {
-              if let Some(reason) = target.limit {
-                let _ = self.map_unwrap_budget.limit.set(reason);
-              }
+              let limit = target.limit;
               let Some((group, scope)) = target.enter_sequence(&mut self.state, cursor) else {
+                if let Some(reason) = limit {
+                  let _ = self.map_unwrap_budget.limit.set(reason);
+                }
                 return Ok(None);
               };
               let result = self.seq_match_group(&group, elems, cursor, ctx);
               scope.restore(&mut self.state);
+              if let Some(reason) = limit.filter(|_| matches!(result, Ok(None))) {
+                let _ = self.map_unwrap_budget.limit.set(reason);
+              }
               return result;
             }
           } else if let Some(rule) = unwrap_sequence_rule(self.state.cddl, ident) {
@@ -2930,6 +2955,9 @@ impl<'a> CBORValidator<'a> {
       let mut choices = search.lock().expect("map unwrap choices lock");
       if !choices.advance() {
         self.errors = failures;
+        for reason in choices.unwrap_diagnostics.unresolved() {
+          self.add_error(reason.into());
+        }
         return Ok(parent_visible && !choices.saw_unwrap);
       }
       drop(choices);
@@ -3011,7 +3039,7 @@ where
 
     if !self.errors.is_empty() {
       if let Some(reason) = self.map_unwrap_budget.limit.get() {
-        return Err(Error::from_validator(self, (*reason).into()));
+        self.add_error((*reason).into());
       }
       return Err(Error::Validation(self.errors.clone()));
     }

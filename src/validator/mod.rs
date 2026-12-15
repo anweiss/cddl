@@ -34,6 +34,8 @@ use std::collections::{HashMap, HashSet};
 use std::convert::TryFrom;
 use std::error::Error;
 use std::rc::Rc;
+#[cfg(any(feature = "json", feature = "cbor"))]
+use std::sync::atomic::{AtomicUsize, Ordering};
 
 #[cfg(feature = "cbor")]
 use cbor::CBORValidator;
@@ -727,7 +729,55 @@ const INLINE_UNWRAP: &str = "#inline-unwrap\0";
 const MAX_MAP_UNWRAP_DEPTH: usize = 32;
 
 #[cfg(any(feature = "json", feature = "cbor"))]
+const MAX_MAP_UNWRAP_VISITS: usize = 16_384;
+
+#[cfg(any(feature = "json", feature = "cbor"))]
 const MAP_UNWRAP_DEPTH_ERROR: &str = "map unwrap recursion limit exceeded";
+
+#[cfg(any(feature = "json", feature = "cbor"))]
+struct MapUnwrapWork(AtomicUsize);
+
+#[cfg(any(feature = "json", feature = "cbor"))]
+impl Default for MapUnwrapWork {
+  fn default() -> Self {
+    Self(AtomicUsize::new(MAX_MAP_UNWRAP_VISITS))
+  }
+}
+
+#[cfg(any(feature = "json", feature = "cbor"))]
+impl MapUnwrapWork {
+  fn charge(&self) -> Result<(), &'static str> {
+    self
+      .0
+      .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |remaining| {
+        remaining.checked_sub(1)
+      })
+      .map(|_| ())
+      .map_err(|_| "map unwrap work limit exceeded")
+  }
+}
+
+#[cfg(any(feature = "json", feature = "cbor"))]
+#[derive(Default)]
+struct MapUnwrapDiagnostics(HashMap<String, Option<&'static str>>);
+
+#[cfg(any(feature = "json", feature = "cbor"))]
+impl MapUnwrapDiagnostics {
+  fn record(&mut self, marker: &str, reason: &'static str, matched: bool) {
+    let outcome = self.0.entry(marker.to_owned()).or_insert(Some(reason));
+    // A matched arm settles this unwrap even if a later sibling forces replay.
+    if matched {
+      *outcome = None;
+    }
+  }
+
+  fn unresolved(&self) -> Vec<&'static str> {
+    let mut reasons: Vec<_> = self.0.values().filter_map(|reason| *reason).collect();
+    reasons.sort_unstable();
+    reasons.dedup();
+    reasons
+  }
+}
 
 #[cfg(any(feature = "json", feature = "cbor"))]
 fn map_unwrap_operand<'a, 'b>(
@@ -982,7 +1032,9 @@ impl<'a> MapUnwrap<'a> {
     state: &ValidationState<'a>,
     ident: &Identifier<'a>,
     operand: &Type1<'a>,
+    work: &MapUnwrapWork,
   ) -> Result<Option<Self>, &'static str> {
+    work.charge()?;
     let target = Self::resolve_group(state.cddl, ident, std::slice::from_ref(operand))?;
     Ok((target.group.is_some() || target.limit.is_some()).then_some(target))
   }
@@ -1005,10 +1057,12 @@ impl<'a> MapUnwrap<'a> {
   fn from_entry(
     state: &ValidationState<'a>,
     entry: &ValueMemberKeyEntry<'a>,
+    work: &MapUnwrapWork,
   ) -> Result<Option<Self>, &'static str> {
     let Some((ident, generic_args)) = map_unwrap_operand(entry) else {
       return Ok(None);
     };
+    work.charge()?;
     let args = generic_args
       .map(|args| resolved_generic_args(state, args))
       .transpose()
@@ -3622,6 +3676,42 @@ mod tests {
   #![cfg(not(target_arch = "wasm32"))]
 
   use super::*;
+
+  #[cfg(any(feature = "json", feature = "cbor"))]
+  #[test]
+  fn successful_map_unwraps_consume_a_shared_work_allowance() {
+    let cddl = cddl_from_str(
+      "root = { ~left, ~right }\nleft = { a: int }\nright = { b: int }",
+      true,
+    )
+    .unwrap();
+    let Rule::Type { rule, .. } = &cddl.rules[0] else {
+      panic!("expected a root type");
+    };
+    let Type2::Map { group, .. } = &rule.value.type_choices[0].type1.type2 else {
+      panic!("expected a root map");
+    };
+    let state = ValidationState::new(
+      &cddl,
+      #[cfg(feature = "additional-controls")]
+      None,
+    );
+    let work = MapUnwrapWork(AtomicUsize::new(1));
+    let mut resolved = group.group_choices[0]
+      .group_entries
+      .iter()
+      .map(|(entry, _)| {
+        let GroupEntry::ValueMemberKey { ge, .. } = entry else {
+          panic!("expected an unwrap member");
+        };
+        MapUnwrap::from_entry(&state, ge, &work)
+      });
+    assert!(matches!(resolved.next(), Some(Ok(Some(target))) if target.group.is_some()));
+    assert!(matches!(
+      resolved.next(),
+      Some(Err("map unwrap work limit exceeded"))
+    ));
+  }
 
   fn numeric_test_state<'a>(cddl: &'a CDDL<'a>) -> ValidationState<'a> {
     ValidationState::new(

@@ -307,6 +307,17 @@ fn unwrap_reports_limited_search_only_when_no_alternative_matches() {
     r#"{"a":"x"}"#,
     "map unwrap generic alias depth limit exceeded",
   );
+
+  let aliases = "r = { ~m<int>, b: int }\nm<T> = m<[T]> / { a: T }";
+  for result in results(aliases, r#"{"a":1,"b":"wrong"}"#) {
+    let error = result.unwrap_err();
+    assert!(
+      error.contains("/b") || error.contains("/\"b\""),
+      "{}",
+      error
+    );
+    assert!(!error.contains("alias depth limit"), "{}", error);
+  }
 }
 
 #[test]
