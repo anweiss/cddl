@@ -2601,15 +2601,18 @@ impl<'a> CBORValidator<'a> {
         // change this)
         if let Some((ident, args)) = unwrap_operand(&ge.entry_type) {
           if let Some(operand) = inline_unwrap_operand(ident, args) {
-            let mut groups = inline_unwrap_groups(operand).peekable();
-            if groups.peek().is_some() {
-              for group in groups {
-                let result = self.seq_match_group(group, elems, cursor, ctx)?;
-                if result.is_some() {
-                  return Ok(result);
-                }
+            if let Some(target) = MapUnwrap::from_inline_sequence(&self.state, ident, operand)
+              .map_err(|reason| Error::from_validator(self, reason.into()))?
+            {
+              if let Some(reason) = target.limit {
+                let _ = self.map_unwrap_budget.limit.set(reason);
               }
-              return Ok(None);
+              let Some((group, scope)) = target.enter_sequence(&mut self.state, cursor) else {
+                return Ok(None);
+              };
+              let result = self.seq_match_group(&group, elems, cursor, ctx);
+              scope.restore(&mut self.state);
+              return result;
             }
           } else if let Some(rule) = unwrap_sequence_rule(self.state.cddl, ident) {
             return self.seq_match_unwrap(ident, args, rule, elems, cursor, ctx);
@@ -4644,10 +4647,10 @@ where
         generic_args,
         ..
       } => {
-        if let Some(operand) = inline_unwrap_operand(ident, generic_args.as_ref()) {
-          if !inline_unwrap_choices(operand).is_empty() {
-            return self.visit_type1(operand);
-          }
+        if let Some(value) =
+          inline_unwrap_operand(ident, generic_args.as_ref()).and_then(inline_unwrapped_value)
+        {
+          return self.visit_type(&value);
         }
         // Per
         // https://github.com/w3c/did-spec-registries/pull/138#issuecomment-719739215,

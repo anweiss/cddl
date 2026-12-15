@@ -779,7 +779,11 @@ fn inline_unwrap_choices<'a, 'b>(operand: &'b Type1<'a>) -> Vec<&'b Type1<'a>> {
       Type2::ParenthesizedType { pt, .. } if choice.operator.is_none() => {
         pending.extend(pt.type_choices.iter().rev().map(|choice| &choice.type1));
       }
-      Type2::Array { .. } | Type2::Map { .. } | Type2::TaggedData { .. } => choices.push(choice),
+      Type2::Array { .. } | Type2::Map { .. } | Type2::TaggedData { .. }
+        if choice.operator.is_none() =>
+      {
+        choices.push(choice);
+      }
       _ => {}
     }
   }
@@ -787,13 +791,26 @@ fn inline_unwrap_choices<'a, 'b>(operand: &'b Type1<'a>) -> Vec<&'b Type1<'a>> {
 }
 
 #[cfg(any(feature = "json", feature = "cbor"))]
-fn inline_unwrap_groups<'a, 'b>(operand: &'b Type1<'a>) -> impl Iterator<Item = &'b Group<'a>> {
-  inline_unwrap_choices(operand)
-    .into_iter()
-    .filter_map(|choice| match (&choice.operator, &choice.type2) {
-      (None, Type2::Array { group, .. } | Type2::Map { group, .. }) => Some(group),
-      _ => None,
-    })
+fn inline_unwrapped_value<'a>(operand: &Type1<'a>) -> Option<Type<'a>> {
+  let mut type_choices = Vec::new();
+  for choice in inline_unwrap_choices(operand) {
+    if let Type2::TaggedData { t, .. } = &choice.type2 {
+      type_choices.extend(t.type_choices.iter().cloned());
+    } else {
+      type_choices.push(TypeChoice {
+        type1: choice.clone(),
+        #[cfg(feature = "ast-comments")]
+        comments_before_type: None,
+        #[cfg(feature = "ast-comments")]
+        comments_after_type: None,
+      });
+    }
+  }
+  (!type_choices.is_empty()).then_some(Type {
+    type_choices,
+    #[cfg(feature = "ast-span")]
+    span: operand.span,
+  })
 }
 
 #[cfg(any(feature = "json", feature = "cbor"))]
@@ -961,6 +978,30 @@ struct MapUnwrapScope<'a> {
 
 #[cfg(any(feature = "json", feature = "cbor"))]
 impl<'a> MapUnwrap<'a> {
+  fn from_inline_sequence(
+    state: &ValidationState<'a>,
+    ident: &Identifier<'a>,
+    operand: &Type1<'a>,
+  ) -> Result<Option<Self>, &'static str> {
+    let target = Self::resolve_group(state.cddl, ident, std::slice::from_ref(operand))?;
+    Ok((target.group.is_some() || target.limit.is_some()).then_some(target))
+  }
+
+  fn enter_sequence(
+    self,
+    state: &mut ValidationState<'a>,
+    cursor: usize,
+  ) -> Option<(Cow<'a, Group<'a>>, MapUnwrapScope<'a>)> {
+    let marker = format!(
+      "#sequence-unwrap\0{}\0{}\0{cursor}",
+      self.identity, state.data_location
+    );
+    if state.visited_rules.contains(&marker) {
+      return None;
+    }
+    Some((self.group?, Self::enter(state, marker)))
+  }
+
   fn from_entry(
     state: &ValidationState<'a>,
     entry: &ValueMemberKeyEntry<'a>,

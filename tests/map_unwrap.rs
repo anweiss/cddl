@@ -239,6 +239,39 @@ fn unwrap_matches_bound_inline_arrays() {
 }
 
 #[test]
+fn bound_array_unwrap_resolves_named_generic_alternatives() {
+  for other in ["other = [tstr]", "other = pair<tstr>\npair<T> = [T]"] {
+    let schema = format!("r = box<([int] / other)>\nbox<T> = [~T, bool]\n{other}");
+    check(&schema, "[1,true]", true);
+    check(&schema, r#"["a",true]"#, true);
+    check(&schema, "[false,true]", false);
+  }
+}
+
+#[test]
+fn bound_tag_unwrap_validates_the_payload() {
+  for (operand, bare, tagged) in [
+    ("#6.100(int)", &[1][..], &[0xd8, 100, 1][..]),
+    (
+      "(#6.100(int) / #6.101(tstr))",
+      &[0x61, b'a'][..],
+      &[0xd8, 101, 0x61, b'a'][..],
+    ),
+  ] {
+    let schema = format!("r = box<{operand}>\nbox<T> = ~T");
+    for (wire, expected) in [(bare, true), (tagged, false)] {
+      let actual = cddl::validate_cbor_from_slice(
+        &schema,
+        wire,
+        #[cfg(feature = "additional-controls")]
+        None,
+      );
+      assert_eq!(actual.is_ok(), expected, "{operand}: {actual:?}");
+    }
+  }
+}
+
+#[test]
 fn unwrap_recursion_can_continue_after_consuming_map_members() {
   let schema = "r = { ~m }\nm = { tstr => uint, ? ~m }";
   check(schema, r#"{"a":1,"b":2}"#, true);
