@@ -195,6 +195,18 @@ fn unwrap_keeps_finite_arms_of_recursive_generic_aliases() {
 }
 
 #[test]
+fn partially_expanded_optional_unwrap_can_be_omitted() {
+  let schema = "r = { ? ~m<int>, b: bool }\nm<T> = m<[T]> / { a: T }";
+  check(schema, r#"{"b":true}"#, true);
+  check(schema, r#"{"a":[1],"b":true}"#, true);
+  check_limit(
+    schema,
+    r#"{"a":"wrong","b":true}"#,
+    "map unwrap generic alias depth limit exceeded",
+  );
+}
+
+#[test]
 fn unwrap_retries_choices_with_required_siblings() {
   check(
     "r = { ~m, b: tstr }\nm = { (b: tstr // a: tstr) }",

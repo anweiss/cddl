@@ -1835,7 +1835,7 @@ impl<'a> JSONValidator<'a> {
     }
     let Some(group) = target.group.as_deref() else {
       if let Some(reason) = target.limit {
-        self.record_unwrap_diagnostic(reason, false);
+        self.record_unwrap_diagnostic(reason, true);
       }
       return Ok(());
     };
@@ -1855,32 +1855,28 @@ impl<'a> JSONValidator<'a> {
       .count()
       == MAX_MAP_UNWRAP_DEPTH
     {
-      self.record_unwrap_diagnostic(MAP_UNWRAP_DEPTH_ERROR, false);
+      self.record_unwrap_diagnostic(MAP_UNWRAP_DEPTH_ERROR, true);
       return Ok(());
+    }
+    if let Some(reason) = target.limit {
+      self.record_unwrap_diagnostic(reason, false);
     }
     let _depth = self.enter_map_rule()?;
     let scope = MapUnwrap::enter(&mut self.state, marker);
-    let result = self.visit_map_group_repetitions(min, max, |v| {
-      let before = v.errors.len();
-      v.visit_group(group)?;
-      if let Some(reason) = target.limit {
-        v.record_unwrap_diagnostic(reason, v.errors.len() == before);
-      }
-      Ok(())
-    });
+    let result = self.visit_map_group_repetitions(min, max, |v| v.visit_group(group));
     scope.restore(&mut self.state);
     result
   }
 
-  fn record_unwrap_diagnostic(&mut self, reason: &'static str, matched: bool) {
+  fn record_unwrap_diagnostic(&mut self, reason: &'static str, blocking: bool) {
     if let Some(search) = &self.map_choice_search {
       search
         .lock()
         .expect("map choice search lock")
         .unwrap_diagnostics
-        .record(reason, matched);
+        .record(reason, blocking);
     }
-    if !matched {
+    if blocking {
       self.add_error(reason.into());
     }
   }

@@ -37,10 +37,7 @@ use std::rc::Rc;
 #[cfg(any(feature = "json", feature = "cbor"))]
 use std::{
   collections::VecDeque,
-  sync::{
-    atomic::{AtomicUsize, Ordering},
-    Arc, Mutex,
-  },
+  sync::{Arc, Mutex},
 };
 
 #[cfg(feature = "cbor")]
@@ -735,7 +732,7 @@ const INLINE_UNWRAP: &str = "#inline-unwrap\0";
 const MAX_MAP_UNWRAP_DEPTH: usize = 32;
 
 #[cfg(any(feature = "json", feature = "cbor"))]
-const MAX_MAP_UNWRAP_EXPANSIONS: usize = 16_384;
+const MAX_MAP_UNWRAP_WORK: usize = 16_384;
 
 #[cfg(any(feature = "json", feature = "cbor"))]
 const MAP_UNWRAP_CACHE_SIZE: usize = 32;
@@ -744,7 +741,7 @@ const MAP_UNWRAP_CACHE_SIZE: usize = 32;
 const MAP_UNWRAP_DEPTH_ERROR: &str = "map unwrap recursion limit exceeded";
 
 #[cfg(any(feature = "json", feature = "cbor"))]
-#[derive(Clone, Copy, PartialEq, Eq)]
+#[derive(Clone, Copy, PartialEq, Eq, Hash)]
 enum MapUnwrapMode {
   Map,
   Sequence,
@@ -753,22 +750,35 @@ enum MapUnwrapMode {
 
 #[cfg(any(feature = "json", feature = "cbor"))]
 struct MapUnwrapWork<'a> {
-  remaining: AtomicUsize,
-  cache: Mutex<VecDeque<(MapUnwrapMode, Arc<MapUnwrap<'a>>)>>,
+  cache: Mutex<MapUnwrapCache<'a>>,
+}
+
+#[cfg(any(feature = "json", feature = "cbor"))]
+struct MapUnwrapCache<'a> {
+  remaining: usize,
+  charged: HashSet<(MapUnwrapMode, String)>,
+  entries: VecDeque<(MapUnwrapMode, Arc<MapUnwrap<'a>>)>,
 }
 
 #[cfg(any(feature = "json", feature = "cbor"))]
 impl Default for MapUnwrapWork<'_> {
   fn default() -> Self {
-    Self {
-      remaining: AtomicUsize::new(MAX_MAP_UNWRAP_EXPANSIONS),
-      cache: Mutex::default(),
-    }
+    Self::new(MAX_MAP_UNWRAP_WORK)
   }
 }
 
 #[cfg(any(feature = "json", feature = "cbor"))]
 impl<'a> MapUnwrapWork<'a> {
+  fn new(remaining: usize) -> Self {
+    Self {
+      cache: Mutex::new(MapUnwrapCache {
+        remaining,
+        charged: HashSet::new(),
+        entries: VecDeque::new(),
+      }),
+    }
+  }
+
   fn resolve(
     &self,
     cddl: &'a CDDL<'a>,
@@ -779,25 +789,29 @@ impl<'a> MapUnwrapWork<'a> {
     let identity = generic_instantiation_key(&qualified_ident_key(name), args);
     let mut cache = self.cache.lock().expect("map unwrap cache lock");
     if let Some(index) = cache
+      .entries
       .iter()
       .position(|(kind, target)| *kind == mode && target.identity == identity)
     {
-      let entry = cache.remove(index).expect("cache position exists");
+      let entry = cache.entries.remove(index).expect("cache position exists");
       let target = entry.1.clone();
-      cache.push_front(entry);
+      cache.entries.push_front(entry);
       return Ok(target);
     }
-    self
-      .remaining
-      .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |remaining| {
-        remaining.checked_sub(1)
-      })
-      .map_err(|_| "map unwrap work limit exceeded")?;
-    let target = Arc::new(MapUnwrap::resolve(cddl, name, args, identity, mode)?);
-    if cache.len() == MAP_UNWRAP_CACHE_SIZE {
-      cache.pop_back();
+    let key = (mode, identity);
+    if !cache.charged.contains(&key) {
+      // Bound the retained identities as well as the number of instantiations.
+      cache.remaining = cache
+        .remaining
+        .checked_sub(1 + key.1.len() / 256)
+        .ok_or("map unwrap work limit exceeded")?;
+      cache.charged.insert(key.clone());
     }
-    cache.push_front((mode, target.clone()));
+    let target = Arc::new(MapUnwrap::resolve(cddl, name, args, key.1, mode)?);
+    if cache.entries.len() == MAP_UNWRAP_CACHE_SIZE {
+      cache.entries.pop_back();
+    }
+    cache.entries.push_front((mode, target.clone()));
     Ok(target)
   }
 }
@@ -812,11 +826,11 @@ struct MapUnwrapDiagnostics {
 
 #[cfg(any(feature = "json", feature = "cbor"))]
 impl MapUnwrapDiagnostics {
-  fn record(&mut self, reason: &'static str, matched: bool) {
-    if matched {
-      self.partial.get_or_insert(reason);
-    } else {
+  fn record(&mut self, reason: &'static str, blocking: bool) {
+    if blocking {
       self.blocked.get_or_insert(reason);
+    } else {
+      self.partial.get_or_insert(reason);
     }
   }
 
@@ -3767,10 +3781,7 @@ mod tests {
       #[cfg(feature = "additional-controls")]
       None,
     );
-    let work = MapUnwrapWork {
-      remaining: AtomicUsize::new(1),
-      cache: Mutex::default(),
-    };
+    let work = MapUnwrapWork::new(1);
     let resolve = |index: usize| {
       let GroupEntry::ValueMemberKey { ge, .. } = &group.group_choices[0].group_entries[index].0
       else {
@@ -3781,6 +3792,8 @@ mod tests {
     let expanded = resolve(0).unwrap().unwrap();
     assert!(expanded.group.is_some());
     assert!(Arc::ptr_eq(&expanded, &resolve(0).unwrap().unwrap()));
+    work.cache.lock().unwrap().entries.clear();
+    assert!(resolve(0).unwrap().unwrap().group.is_some());
     assert!(matches!(resolve(1), Err("map unwrap work limit exceeded")));
   }
 
