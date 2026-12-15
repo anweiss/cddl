@@ -424,3 +424,16 @@ fn recursive_choices_must_consume_input_before_reentering_a_choice() {
   let productive = "choice = { next: reference } / tstr\nreference = choice";
   assert!(generate_rust_code(productive).is_ok());
 }
+
+#[test]
+fn scoped_generation_rejects_only_reachable_nonprogressing_choices() {
+  let source = "choice = reference / null\nreference = choice\nrecord = { n: uint }\nwrapper = { xs: [* choice] }";
+  let options = CodegenOptions::default();
+  assert!(generate_rust_code_for_rule(source, "record", None, &options).is_ok());
+  for root in ["choice", "wrapper"] {
+    assert!(matches!(
+      generate_rust_code_for_rule(source, root, None, &options),
+      Err(CodegenError::NonProgressingChoice(name)) if name == "Choice"
+    ));
+  }
+}

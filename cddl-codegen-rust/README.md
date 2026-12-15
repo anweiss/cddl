@@ -138,6 +138,10 @@ Equivalent generated choice variants are emitted once, in first-occurrence
 order, with documentation from every occurrence. Constraints such as `.regexp`
 and `.size` do not create distinct Rust representations; decoding cannot
 distinguish such alternatives without also validating their constraints.
+
+Generated CBOR choices that buffer wire values share a decoding budget across
+nested attempts in each generated helper module. A limit can reject deeply
+nested or ambiguous inputs; successful fallback alternatives can still match.
 Distinct payload types and string literals are retained; colliding Rust variant
 names receive numeric suffixes.
 

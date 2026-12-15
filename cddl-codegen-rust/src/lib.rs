@@ -176,6 +176,10 @@ pub enum GroupKey {
 pub struct WireTags {
   pub tags: BTreeSet<u64>,
   pub any: bool,
+  /// The decoder has a native, untagged alternative other than null.
+  pub bare: bool,
+  /// The decoder explicitly accepts untagged null.
+  pub null: bool,
 }
 
 impl WireTags {
@@ -211,7 +215,9 @@ impl Encoding {
     match self {
       Self::Tag(tag) => Some(tag.tag),
       Self::ExplicitTag(tag, _) => Some(*tag),
-      Self::Container(base, args) if base == "Option" => args.first()?.as_ref()?.wire_tag(),
+      Self::Container(base, args) if base == "Option" || base == "Box" => {
+        args.first()?.as_ref()?.wire_tag()
+      }
       _ => None,
     }
   }
@@ -224,6 +230,10 @@ impl Encoding {
   }
 
   fn spec(&self, tag_mod: &str) -> String {
+    self.spec_with_default(tag_mod, "_")
+  }
+
+  fn spec_with_default(&self, tag_mod: &str, default: &str) -> String {
     match self {
       Self::Bytes => "serde_with::Bytes".into(),
       Self::Tag(tag) => format!("{}::{}::Adapter", tag_mod, tag.ident),
@@ -231,9 +241,10 @@ impl Encoding {
         "{}::Tagged<{}, {}>",
         tag_mod,
         tag,
-        inner
-          .as_ref()
-          .map_or_else(|| "serde_with::Same".into(), |e| e.spec(tag_mod))
+        inner.as_ref().map_or_else(
+          || "serde_with::Same".into(),
+          |e| e.spec_with_default(tag_mod, default)
+        )
       ),
       Self::Container(base, args) => {
         let args = args
@@ -241,8 +252,8 @@ impl Encoding {
           .map(|arg| {
             arg
               .as_ref()
-              .map(|e| e.spec(tag_mod))
-              .unwrap_or_else(|| "_".into())
+              .map(|e| e.spec_with_default(tag_mod, default))
+              .unwrap_or_else(|| default.into())
           })
           .collect::<Vec<_>>()
           .join(", ");
@@ -434,21 +445,40 @@ fn collect_wire_tags<'a>(
   visited: &mut BTreeSet<&'a str>,
   wire: &mut WireTags,
 ) -> Result<(), CodegenError> {
+  let ty = ty.trim();
   if !visited.insert(ty) {
     return Ok(());
   }
-  if let Some(tag) = alias_encoding(ty, aliases, &mut Vec::new())?.and_then(|e| e.wire_tag()) {
+  if let Some((target, tag)) = aliases.get(ty) {
+    if let Some(tag) = tag {
+      wire.tags.insert(tag.tag);
+    } else {
+      collect_wire_tags(target, aliases, choices, visited, wire)?;
+    }
+  } else if let Some(inner) = transparent_type_inner(ty, "Option") {
+    wire.null = true;
+    collect_wire_tags(inner, aliases, choices, visited, wire)?;
+  } else if let Some(inner) = transparent_type_inner(ty, "Box") {
+    collect_wire_tags(inner, aliases, choices, visited, wire)?;
+  } else if let Some(tag) = alias_encoding(ty, aliases, &mut Vec::new())?.and_then(|e| e.wire_tag())
+  {
     wire.tags.insert(tag);
   } else if ty.trim_start_matches("::") == "ciborium::Value" {
     wire.any = true;
-  } else if let Some((target, _)) = aliases.get(ty) {
-    collect_wire_tags(target, aliases, choices, visited, wire)?;
-  } else if let Some(inner) = transparent_type_inner(ty, "Option") {
-    collect_wire_tags(inner, aliases, choices, visited, wire)?;
   } else if let Some(variants) = choices.get(ty) {
-    for inner in variants.iter().filter_map(|v| v.inner_type.as_deref()) {
-      collect_wire_tags(inner, aliases, choices, visited, wire)?;
+    for variant in *variants {
+      if let Some(inner) = &variant.inner_type {
+        collect_wire_tags(inner, aliases, choices, visited, wire)?;
+      } else if variant.rename.is_some() {
+        wire.bare = true;
+      } else {
+        wire.null = true;
+      }
     }
+  } else if ty == "()" {
+    wire.null = true;
+  } else {
+    wire.bare = true;
   }
   Ok(())
 }
@@ -1008,6 +1038,7 @@ pub fn lower_rust_types_from_ast(
   let comments = CommentMap::new(source);
   let mut type_defs = collect_type_defs(cddl, &comments, opts)?;
   apply_options(&mut type_defs, opts);
+  reject_nonprogressing_choices(&type_defs, None)?;
   append_fundamental_aliases(cddl, &mut type_defs, opts, true)?;
   apply_alias_encodings(cddl, &mut type_defs, opts, None)?;
   Ok(type_defs)
@@ -1044,8 +1075,9 @@ pub fn generate_rust_code_for_rule_from_ast(
   let comments = CommentMap::new(source);
   let mut type_defs = collect_type_defs(cddl, &comments, opts)?;
   apply_options(&mut type_defs, opts);
-  let mut fundamental_aliases = append_fundamental_aliases(cddl, &mut type_defs, opts, false)?;
   let rust_rule_name = to_pascal_case(rule_name);
+  reject_nonprogressing_choices(&type_defs, Some(&rust_rule_name))?;
+  let mut fundamental_aliases = append_fundamental_aliases(cddl, &mut type_defs, opts, false)?;
   apply_alias_encodings(cddl, &mut type_defs, opts, Some(&rust_rule_name))?;
   let mut key_aliases = known_type_aliases(&type_defs);
   let mut group_helpers = included_group_helpers(&type_defs, &rust_rule_name);
@@ -1199,6 +1231,7 @@ fn render_single_type(
     needs_explicit_tags(&scoped_defs),
     used.contains(&format!("{tag_mod}::Epoch"))
       || (opts.fundamental_aliases && used.contains(&format!("__cddl_prelude_{exact_name}::Time"))),
+    has_buffered_cbor_choices(&scoped_defs),
   )?;
   match matching {
     RustTypeDef::Struct {
@@ -1437,7 +1470,7 @@ fn collect_type_defs(
     }
   }
   defs.extend(groups.helpers);
-  apply_recursive_boxing(&mut defs)?;
+  apply_recursive_boxing(&mut defs);
   Ok(defs)
 }
 
@@ -1539,10 +1572,40 @@ fn recursive_targets(
   targets
 }
 
-fn reject_nonprogressing_choices(
+fn reachable_definitions(
+  root: &str,
   defs: &[RustTypeDef],
   index_by_name: &BTreeMap<&str, usize>,
+) -> BTreeSet<usize> {
+  let mut pending = index_by_name
+    .get(root)
+    .copied()
+    .into_iter()
+    .collect::<Vec<_>>();
+  let mut reached = BTreeSet::new();
+  while let Some(index) = pending.pop() {
+    if reached.insert(index) {
+      pending.extend(
+        definition_references(&defs[index])
+          .into_iter()
+          .flat_map(type_tokens)
+          .filter_map(|name| index_by_name.get(name).copied()),
+      );
+    }
+  }
+  reached
+}
+
+fn reject_nonprogressing_choices(
+  defs: &[RustTypeDef],
+  root: Option<&str>,
 ) -> Result<(), CodegenError> {
+  let index_by_name: BTreeMap<_, _> = defs
+    .iter()
+    .enumerate()
+    .map(|(index, def)| (def_name(def), index))
+    .collect();
+  let reached = root.map(|root| reachable_definitions(root, defs, &index_by_name));
   let edges: Vec<Vec<usize>> = defs
     .iter()
     .map(|def| match def {
@@ -1551,14 +1614,18 @@ fn reject_nonprogressing_choices(
         ..
       } => definition_references(def)
         .into_iter()
-        .flat_map(|ty| recursive_targets(ty, index_by_name, defs, RecursionEdge::SameInput))
+        .flat_map(|ty| recursive_targets(ty, &index_by_name, defs, RecursionEdge::SameInput))
         .collect(),
       _ => Vec::new(),
     })
     .collect();
   let scc_ids = compute_scc_ids(&edges);
   for (index, targets) in edges.iter().enumerate() {
-    if targets.iter().any(|&dst| scc_ids[index] == scc_ids[dst]) {
+    if reached
+      .as_ref()
+      .is_none_or(|reached| reached.contains(&index))
+      && targets.iter().any(|&dst| scc_ids[index] == scc_ids[dst])
+    {
       return Err(CodegenError::NonProgressingChoice(
         def_name(&defs[index]).into(),
       ));
@@ -1567,14 +1634,13 @@ fn reject_nonprogressing_choices(
   Ok(())
 }
 
-fn apply_recursive_boxing(defs: &mut [RustTypeDef]) -> Result<(), CodegenError> {
+fn apply_recursive_boxing(defs: &mut [RustTypeDef]) {
   let names: Vec<_> = defs.iter().map(|def| def_name(def).to_string()).collect();
   let index_by_name: BTreeMap<_, _> = names
     .iter()
     .enumerate()
     .map(|(idx, name)| (name.as_str(), idx))
     .collect();
-  reject_nonprogressing_choices(defs, &index_by_name)?;
   let targets: BTreeMap<_, _> = defs
     .iter()
     .flat_map(definition_references)
@@ -1617,7 +1683,6 @@ fn apply_recursive_boxing(defs: &mut [RustTypeDef]) -> Result<(), CodegenError> 
       RustTypeDef::TypeAlias { .. } => {}
     }
   }
-  Ok(())
 }
 
 fn compute_scc_ids(edges: &[Vec<usize>]) -> Vec<usize> {
@@ -2947,8 +3012,9 @@ fn render_tag_helpers(
   adapters: bool,
   explicit_tags: bool,
   epoch: bool,
+  buffered_choices: bool,
 ) -> Result<(), CodegenError> {
-  if tags.is_empty() && !explicit_tags && !epoch {
+  if tags.is_empty() && !explicit_tags && !epoch && !buffered_choices {
     return Ok(());
   }
 
@@ -2956,6 +3022,9 @@ fn render_tag_helpers(
   writeln!(output, "#[allow(non_snake_case, unused_imports)]")?;
   writeln!(output, "pub mod {} {{", mod_name)?;
 
+  if buffered_choices {
+    render_cbor_choice_budget(output);
+  }
   if epoch || tags.iter().any(|tag| tag.ident == "time") {
     output.push_str(
       r#"
@@ -2997,6 +3066,85 @@ fn render_tag_helpers(
   }
   if explicit_tags {
     render_explicit_tag_wrapper(output);
+  }
+
+  fn render_cbor_choice_budget(output: &mut String) {
+    output.push_str(
+      r#"
+      const CBOR_CHOICE_LIMIT: &str = "CBOR choice decoding limit exceeded";
+      std::thread_local! {
+          static CBOR_CHOICES: std::cell::Cell<(usize, usize, bool)> =
+              const { std::cell::Cell::new((0, 0, false)) };
+      }
+
+      pub(super) struct CborChoiceBudget;
+
+      impl CborChoiceBudget {
+          pub(super) fn enter() -> Result<Self, &'static str> {
+              CBOR_CHOICES.with(|state| {
+                  let (depth, remaining, exceeded) = state.get();
+                  if depth >= 64 || (depth > 0 && remaining == 0) {
+                      state.set((depth, remaining, true));
+                      return Err(CBOR_CHOICE_LIMIT);
+                  }
+                  state.set((depth + 1, remaining, exceeded));
+                  Ok(Self)
+              })
+          }
+
+          pub(super) fn charge(&self, value: &ciborium::Value) -> Result<(), &'static str> {
+              let weight = cbor_weight(value);
+              CBOR_CHOICES.with(|state| {
+                  let (depth, remaining, exceeded) = state.get();
+                  if depth == 1 {
+                      // Bound repeat visits by the size of the original buffered value.
+                      state.set((depth, weight.saturating_mul(32), exceeded));
+                  } else if let Some(remaining) = remaining.checked_sub(weight) {
+                      state.set((depth, remaining, exceeded));
+                  } else {
+                      state.set((depth, 0, true));
+                      return Err(CBOR_CHOICE_LIMIT);
+                  }
+                  Ok(())
+              })
+          }
+
+          pub(super) fn exhausted(&self) -> bool {
+              CBOR_CHOICES.with(|state| state.get().2)
+          }
+      }
+
+      impl Drop for CborChoiceBudget {
+          fn drop(&mut self) {
+              CBOR_CHOICES.with(|state| {
+                  let (depth, remaining, exceeded) = state.get();
+                  state.set(if depth == 1 { (0, 0, false) } else { (depth - 1, remaining, exceeded) });
+              });
+          }
+      }
+
+      fn cbor_weight(value: &ciborium::Value) -> usize {
+          let mut pending = vec![value];
+          let mut weight = 0usize;
+          while let Some(value) = pending.pop() {
+              weight = weight.saturating_add(1);
+              match value {
+                  ciborium::Value::Text(text) => weight = weight.saturating_add(text.len()),
+                  ciborium::Value::Bytes(bytes) => weight = weight.saturating_add(bytes.len()),
+                  ciborium::Value::Tag(_, inner) => pending.push(inner),
+                  ciborium::Value::Array(items) => pending.extend(items),
+                  ciborium::Value::Map(entries) => {
+                      for (key, value) in entries {
+                          pending.extend([key, value]);
+                      }
+                  }
+                  _ => {}
+              }
+          }
+          weight
+      }
+  "#,
+    );
   }
 
   for t in tags {
@@ -3313,6 +3461,21 @@ fn needs_explicit_tags(defs: &[RustTypeDef]) -> bool {
   defs.iter().flat_map(definition_encodings).any(contains)
 }
 
+fn preserves_cbor_wire(variants: &[RustEnumVariant], preserve_wire: bool) -> bool {
+  preserve_wire
+    || variants
+      .iter()
+      .any(|variant| variant.encoding.is_some() || !variant.wire_tags.is_plain())
+}
+
+fn has_buffered_cbor_choices(defs: &[RustTypeDef]) -> bool {
+  defs.iter().any(|def| {
+    matches!(def, RustTypeDef::Enum { variants, preserve_wire, .. }
+      if preserves_cbor_wire(variants, *preserve_wire)
+        && (variants.is_empty() || !variants.iter().all(is_string_literal_variant)))
+  })
+}
+
 fn render_type_defs(defs: &[RustTypeDef], opts: &CodegenOptions) -> Result<String, CodegenError> {
   let mut output = String::new();
   let key_aliases = known_type_aliases(defs);
@@ -3325,6 +3488,7 @@ fn render_type_defs(defs: &[RustTypeDef], opts: &CodegenOptions) -> Result<Strin
     needs_tag_adapters(defs),
     needs_explicit_tags(defs),
     referenced_fundamental_aliases(defs).contains(EPOCH_TYPE),
+    has_buffered_cbor_choices(defs),
   )?;
 
   for (idx, def) in defs.iter().enumerate() {
@@ -3545,6 +3709,19 @@ fn numeric_group_map(fields: &[RustField]) -> bool {
     })
 }
 
+fn field_encoding_spec(field: &RustField, tag_mod: &str) -> Option<String> {
+  let default = if field.integer_key.is_some() {
+    "serde_with::Same"
+  } else {
+    "_"
+  };
+  field
+    .encoding
+    .as_ref()
+    .map(|e| e.spec_with_default(tag_mod, default))
+    .or_else(|| serde_as_spec(&field.rust_type))
+}
+
 fn render_struct(
   output: &mut String,
   name: &str,
@@ -3561,13 +3738,7 @@ fn render_struct(
   // than as an array of integers. The attribute must precede the derive.
   let field_specs = fields
     .iter()
-    .map(|field| {
-      field
-        .encoding
-        .as_ref()
-        .map(|e| e.spec(tag_mod))
-        .or_else(|| serde_as_spec(&field.rust_type))
-    })
+    .map(|field| field_encoding_spec(field, tag_mod))
     .collect::<Vec<_>>();
 
   if field_specs.iter().any(Option::is_some) {
@@ -3934,6 +4105,11 @@ fn render_integer_field_serializer(
   )?;
   writeln!(output, "    impl serde::Serialize for __CddlIntegerValue<'_> {{\n        fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {{")?;
   let serialize = if let Some(spec) = spec {
+    let spec = if field.is_boxed {
+      format!("Box<{spec}>")
+    } else {
+      spec.to_string()
+    };
     format!("serde_with::As::<{spec}>::serialize")
   } else if let Some(tag) = field.tag {
     format!("{}::{}::serialize", tag_mod, tag.ident.replace('-', "_"))
@@ -4511,10 +4687,7 @@ fn render_enum(
   layout: (bool, bool, &str),
 ) -> Result<(), CodegenError> {
   let (group_choice, preserve_wire, tag_mod) = layout;
-  let preserve_wire = preserve_wire
-    || variants
-      .iter()
-      .any(|variant| variant.encoding.is_some() || !variant.wire_tags.is_plain());
+  let preserve_wire = preserves_cbor_wire(variants, preserve_wire);
   let mut opts = opts.clone();
   opts.other_variant &= !group_choice;
   let opts = &opts;
@@ -4565,17 +4738,44 @@ fn render_cbor_choice_body(
   output: &mut String,
   variants: &[RustEnumVariant],
   group_choice: bool,
+  tag_mod: &str,
 ) -> Result<(), CodegenError> {
   let has_tagged_branch = variants
     .iter()
     .any(|variant| choice_wire_tag(variant).is_some() || !variant.wire_tags.is_plain());
   let allow_bare_tagged = !variants.iter().any(|variant| variant.wire_tags.any);
+  let mut ordered: Vec<_> = variants
+    .iter()
+    .enumerate()
+    .filter(|(_, v)| !is_string_literal_variant(v))
+    .map(|(i, v)| {
+      (
+        i,
+        v,
+        cbor_choice_guard(v, group_choice, has_tagged_branch, allow_bare_tagged),
+      )
+    })
+    .collect();
+  // For bare CBOR values prefer a schema alternative that does not need a
+  // tag. Only use the permissive tagged decoder if none of those match.
+  ordered.sort_by_key(|(_, variant, _)| {
+    (
+      variant.wire_tags.any,
+      choice_wire_tag(variant).is_some(),
+      !variant.wire_tags.is_plain(),
+    )
+  });
   writeln!(
     output,
     "        if !d.is_human_readable() {{
-            let value = <ciborium::Value as serde::Deserialize>::deserialize(d)?;"
+            let budget = {tag_mod}::CborChoiceBudget::enter().map_err(serde::de::Error::custom)?;
+            let value = <ciborium::Value as serde::Deserialize>::deserialize(d)?;
+            budget.charge(&value).map_err(serde::de::Error::custom)?;"
   )?;
-  if has_tagged_branch {
+  if ordered
+    .iter()
+    .any(|(_, variant, guard)| variant.inner_type.is_some() && guard.contains("wire_tag"))
+  {
     writeln!(
       output,
       "            let wire_tag = match &value {{ ciborium::Value::Tag(tag, _) => Some(*tag), _ => None }};"
@@ -4584,34 +4784,9 @@ fn render_cbor_choice_body(
   for variant in variants.iter().filter(|v| is_string_literal_variant(v)) {
     writeln!(output, "            if matches!(&value, ciborium::Value::Text(s) if s == {:?}) {{ return Ok(Self::{}); }}", variant.rename.as_ref().unwrap(), variant.name)?;
   }
-  let mut ordered: Vec<_> = variants
-    .iter()
-    .enumerate()
-    .filter(|(_, v)| !is_string_literal_variant(v))
-    .collect();
-  // For bare CBOR values prefer a schema alternative that does not need a
-  // tag. Only use the permissive tagged decoder if none of those match.
-  ordered.sort_by_key(|(_, variant)| {
-    (
-      variant.wire_tags.any,
-      choice_wire_tag(variant).is_some(),
-      !variant.wire_tags.is_plain(),
-    )
-  });
-  for (i, variant) in ordered {
-    let guard = cbor_choice_guard(variant, group_choice, has_tagged_branch, allow_bare_tagged);
+  for (i, variant, guard) in ordered {
     if let Some(inner) = variant.payload_type() {
-      let ty = if variant.encoding.is_some() {
-        format!("__CddlEncoded{i}")
-      } else {
-        inner
-      };
-      let value = variant.decoded_payload();
-      writeln!(
-        output,
-        "            if {guard} {{ if let Ok(v) = value.deserialized::<{ty}>() {{ return Ok(Self::{}({value})); }} }}",
-        variant.name
-      )?;
+      render_cbor_payload_arm(output, i, variant, inner, &guard, allow_bare_tagged)?;
     } else {
       writeln!(
         output,
@@ -4622,9 +4797,52 @@ fn render_cbor_choice_body(
   }
   writeln!(
     output,
-    "            return Err(serde::de::Error::custom(\"no matching CDDL alternative\"));
+    "            return Err(serde::de::Error::custom(if budget.exhausted() {{
+                \"CBOR choice decoding limit exceeded\"
+            }} else {{
+                \"no matching CDDL alternative\"
+            }}));
         }}"
   )?;
+  Ok(())
+}
+
+fn render_cbor_payload_arm(
+  output: &mut String,
+  index: usize,
+  variant: &RustEnumVariant,
+  inner: String,
+  guard: &str,
+  allow_bare_tagged: bool,
+) -> Result<(), CodegenError> {
+  let encoded = variant.encoding.is_some();
+  let ty = if encoded {
+    format!("__CddlEncoded{index}")
+  } else {
+    inner
+  };
+  let borrowed = if encoded { "&v.0" } else { "&v" };
+  let payload = variant.decoded_payload();
+  writeln!(
+    output,
+    "            if {guard} {{ if let Ok(v) = value.deserialized::<{ty}>() {{"
+  )?;
+  if !allow_bare_tagged
+    && variant.wire_tags.bare
+    && !variant.wire_tags.tags.is_empty()
+    && choice_wire_tag(variant).is_none()
+  {
+    // A nested choice's permissive legacy decoder can still add a tag if
+    // none of its genuinely bare alternatives matched.
+    writeln!(output, "                if matches!(&value, ciborium::Value::Tag(..)) || ciborium::Value::serialized({borrowed}).is_ok_and(|decoded| !matches!(decoded, ciborium::Value::Tag(..))) {{ return Ok(Self::{}({payload})); }}", variant.name)?;
+  } else {
+    writeln!(
+      output,
+      "                return Ok(Self::{}({payload}));",
+      variant.name
+    )?;
+  }
+  writeln!(output, "            }} }}")?;
   Ok(())
 }
 
@@ -4635,20 +4853,26 @@ fn cbor_choice_guard(
   allow_bare_tagged: bool,
 ) -> String {
   if group_choice || variant.inline_payload {
-    "matches!(value, ciborium::Value::Map(_))".into()
-  } else if let Some(tag) = choice_wire_tag(variant) {
-    if allow_bare_tagged {
+    return "matches!(value, ciborium::Value::Map(_))".into();
+  }
+  if !has_tagged_branch {
+    return "true".into();
+  }
+  let wire = &variant.wire_tags;
+  let allow_bare = allow_bare_tagged || wire.bare || wire.is_plain();
+  let guard = if let Some(tag) = choice_wire_tag(variant) {
+    if allow_bare_tagged || wire.bare {
       format!("wire_tag.is_none() || wire_tag == Some({tag})")
     } else {
       format!("wire_tag == Some({tag})")
     }
-  } else if has_tagged_branch {
-    variant.wire_tags.guard(
-      "wire_tag",
-      allow_bare_tagged || variant.wire_tags.tags.is_empty(),
-    )
   } else {
-    "true".into()
+    wire.guard("wire_tag", allow_bare)
+  };
+  if !allow_bare && wire.null {
+    format!("({guard}) || matches!(value, ciborium::Value::Null)")
+  } else {
+    guard
   }
 }
 
@@ -4869,7 +5093,7 @@ fn render_mixed_enum_deserialize(
   )?;
   if let Some((tag_mod, group_choice)) = wire {
     render_choice_encoding_wrappers(output, variants, tag_mod)?;
-    render_cbor_choice_body(output, variants, group_choice)?;
+    render_cbor_choice_body(output, variants, group_choice, tag_mod)?;
   }
   render_mixed_choice_proxy(output, variants)?;
   render_mixed_enum_decode_arms(output, variants)?;

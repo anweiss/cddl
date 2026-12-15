@@ -234,3 +234,107 @@ fn typed_time_keys_keep_numeric_kinds_and_tags() {
   }
   assert!(actual.is_empty());
 }
+
+#[cddl(
+  path = "tests/fixtures/tagged_choices.cddl",
+  rule = "boxed-choice",
+  substitute("selected" = "Box<Inner>")
+)]
+struct ScopedBoxedChoice;
+
+#[test]
+fn boxed_aliases_and_integer_fields_keep_their_tags() {
+  assert!(matches!(
+    round_trip::<ScopedBoxedChoice>(&date()),
+    ScopedBoxedChoice::Selected(_)
+  ));
+  let key = Value::Integer(0u8.into());
+  let leaf = Value::Map(vec![(key.clone(), Value::Null)]);
+  let wire = Value::Map(vec![(key, Value::Array(vec![leaf, date()]))]);
+  round_trip::<IntegerNode>(&wire);
+}
+
+mod with_any {
+  #![deny(warnings)]
+
+  use super::{date, round_trip, DateOrInt, TextOrTagged, Value, DATE};
+  use cddl_derive::cddl;
+
+  #[cddl(
+    path = "tests/fixtures/tagged_choices.cddl",
+    rule = "bare-or-any",
+    any_type = "ciborium::Value"
+  )]
+  struct WithBare;
+
+  #[cddl(
+    path = "tests/fixtures/tagged_choices.cddl",
+    rule = "number-or-any",
+    any_type = "ciborium::Value"
+  )]
+  struct WithNumber;
+
+  #[cddl(
+    path = "tests/fixtures/tagged_choices.cddl",
+    rule = "nullable-or-any",
+    any_type = "ciborium::Value"
+  )]
+  struct WithNullable;
+
+  #[cddl(
+    path = "tests/fixtures/tagged_choices.cddl",
+    rule = "literal-or-any",
+    any_type = "ciborium::Value"
+  )]
+  struct WithLiteral;
+
+  #[test]
+  fn typed_bare_choices_precede_the_catch_all_without_adding_tags() {
+    let text = Value::Text(DATE.into());
+    assert!(matches!(
+      round_trip::<WithBare>(&text),
+      WithBare::TextOrTagged(_)
+    ));
+    assert!(matches!(
+      round_trip::<WithBare>(&date()),
+      WithBare::TextOrTagged(_)
+    ));
+    assert!(matches!(
+      round_trip::<WithNumber>(&text),
+      WithNumber::Any(_)
+    ));
+    let number = Value::Integer(4u8.into());
+    assert!(matches!(
+      round_trip::<WithNumber>(&number),
+      WithNumber::DateOrInt(_)
+    ));
+    assert!(!matches!(
+      round_trip::<WithNullable>(&Value::Null),
+      WithNullable::Any(_)
+    ));
+    assert!(matches!(
+      round_trip::<WithLiteral>(&Value::Text("auto".into())),
+      WithLiteral::Auto
+    ));
+  }
+}
+
+#[test]
+fn buffered_choice_budget_is_shared_by_nested_attempts_and_resets() {
+  use __cddl_tag_helpers::CborChoiceBudget;
+
+  let value = Value::Text("sample".into());
+  {
+    let budget = CborChoiceBudget::enter().unwrap();
+    budget.charge(&value).unwrap();
+    assert!((0..256).any(|_| {
+      CborChoiceBudget::enter()
+        .and_then(|nested| nested.charge(&value))
+        .is_err()
+    }));
+    assert!(budget.exhausted());
+  }
+  let fresh = CborChoiceBudget::enter().unwrap();
+  assert!(fresh.charge(&value).is_ok());
+  assert!(!fresh.exhausted());
+}

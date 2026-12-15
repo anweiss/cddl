@@ -33,3 +33,13 @@ tuple-node = { next: pair / null }
 pair = [tuple-node, tstr]
 list-node = { next: list-children }
 list-children = [* list-node]
+
+integer-node = { 0 => integer-pair / null }
+integer-pair = [integer-node, tdate]
+selected = inner
+boxed-choice = selected / time
+bare-or-any = text-or-tagged / any
+date-or-int = tdate / int
+number-or-any = date-or-int / any
+nullable-or-any = (tdate / null) / any
+literal-or-any = "auto" / any
