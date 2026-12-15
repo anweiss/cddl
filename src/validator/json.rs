@@ -418,7 +418,6 @@ struct MapChoiceSearch {
 }
 
 const MAX_ADDITIONAL_MAP_REPLAYS: usize = 4096;
-const MAX_ACTIVE_MAP_RULE_CALLS: usize = 64;
 
 struct MapRuleDepth {
   limit: usize,

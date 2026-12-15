@@ -127,8 +127,10 @@ Alternate-only groups obtain their generic parameters from the available
 definitions. An unkeyed map unwrap contributes its group's entries to the
 enclosing map; that map accounts for both ordinary and unwrapped members.
 Same-value generic unwraps use guarded instantiation and preserve
-active markers/work. Actual tagged-payload children inherit numeric work while
-resetting ordinary recursion/negative scopes at a distinct payload location.
+active markers/work. A bound operand goes through the unwrap resolver even
+when it is a single named type, so tag unwrapping validates the payload rather
+than the enclosing tag. Actual tagged-payload children inherit numeric work
+while resetting ordinary recursion/negative scopes at a distinct payload location.
 
 Map key type choices match each key independently: `{ * (int / tstr) => any }`
 accepts mixed integer and text keys in CBOR. Named choices and constraints on
@@ -345,6 +347,12 @@ successful arms retain their validation state. Diagnostic deduplication uses a
 local hash set of complete errors, preserving insertion order and distinct
 locations without retaining bookkeeping across error resets. Named groups with
 no `//=` contributions skip alternative checkpoints entirely.
+
+CBOR named-rule visits on a map track the data location and number of claimed
+pairs. Generic group children inherit these markers and the claim ledger, so
+they may revisit a name after consuming another pair. A same-position revisit
+without progress is still a cycle. The limit of 64 active named-rule visits at
+one map location bounds productive recursion separately from map replay.
 
 CBOR feature gates run before primitive-domain prefilters. Disabled features,
 including an unspecified feature set, skip their target as before; enabled

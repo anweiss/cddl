@@ -307,13 +307,22 @@ fn generic_unwrap_keeps_prelude_tag_payloads() {
 fn bound_tag_unwrap_validates_the_payload() {
   for (operand, bare, tagged) in [
     ("#6.100(int)", &[1][..], &[0xd8, 100, 1][..]),
+    ("tagged<int>", &[1][..], &[0xd8, 100, 1][..]),
     (
       "(#6.100(int) / #6.101(tstr))",
       &[0x61, b'a'][..],
       &[0xd8, 101, 0x61, b'a'][..],
     ),
   ] {
-    let schema = format!("r = box<{operand}>\nbox<T> = ~T");
+    let schema = format!("r = box<{operand}>\nbox<T> = ~T\ntagged<T> = #6.100(T)");
+    if operand == "tagged<int>" {
+      check(&schema, "1", true);
+      check(
+        &schema.replace("box<T> = ~T", "box<T> = [~T, bool]"),
+        "[1,true]",
+        true,
+      );
+    }
     for (wire, expected) in [(bare, true), (tagged, false)] {
       let actual = cddl::validate_cbor_from_slice(
         &schema,
@@ -324,6 +333,13 @@ fn bound_tag_unwrap_validates_the_payload() {
       assert_eq!(actual.is_ok(), expected, "{operand}: {actual:?}");
     }
   }
+}
+
+#[test]
+fn inherited_group_guards_allow_recursion_after_consuming_map_members() {
+  let schema = "r = { g<int> }\ng<T> = (tstr => T, ? h)\nh = (g<int>,)";
+  check(schema, r#"{"a":1,"b":2,"c":3}"#, true);
+  check(schema, r#"{"a":1,"b":2,"c":false}"#, false);
 }
 
 #[test]

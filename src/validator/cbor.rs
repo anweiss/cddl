@@ -381,6 +381,47 @@ impl<'a> CBORValidator<'a> {
     }
   }
 
+  fn visit_named_rule_path<T: std::fmt::Debug + 'static>(
+    &mut self,
+    ident: &Identifier<'a>,
+    visit: impl FnOnce(&mut Self) -> visitor::Result<Error<T>>,
+  ) -> visitor::Result<Error<T>> {
+    let rule = qualified_ident_key(ident);
+    let location = &self.state.data_location;
+    let scope = matches!(self.cbor, Value::Map(_))
+      .then(|| format!("#map-rule\0{}\0{location}\0", location.len()));
+    let marker = if let Some(scope) = &scope {
+      format!("{scope}{rule}\0{}", self.claimed_map_entries.len())
+    } else {
+      format!("{rule}\0{location}")
+    };
+    if self.state.visited_rules.contains(&marker) {
+      return self.record_numeric_cycle(
+        &marker,
+        format!("Recursive rule reference detected: {}", ident),
+      );
+    }
+    if scope.is_some_and(|scope| {
+      self
+        .state
+        .visited_rules
+        .iter()
+        .filter(|rule| rule.starts_with(&scope))
+        .take(MAX_ACTIVE_MAP_RULE_CALLS)
+        .count()
+        == MAX_ACTIVE_MAP_RULE_CALLS
+    }) {
+      return Err(Error::from_validator(
+        self,
+        "map rule recursion limit exceeded".into(),
+      ));
+    }
+    self.state.visited_rules.insert(marker.clone());
+    let result = visit(self);
+    self.state.visited_rules.remove(&marker);
+    result
+  }
+
   fn validate_base64_url_tag(&mut self) {
     if let Value::Tag(33, value) = &self.cbor {
       if let Value::Text(text) = value.as_ref() {
@@ -5046,56 +5087,18 @@ where
       return result;
     }
 
-    // A revisited rule only indicates a cycle when validation has not
-    // consumed any input since the previous visit, so recursion is tracked
-    // per data location: `t /= [t]` must recurse into nested elements
-    // (RFC 8610 Appendix A PEG matching) while a zero-progress reference
-    // like `a /= a` is still caught at its fixed position. NUL cannot
-    // appear in an identifier, so the key is unambiguous.
-    let visited_key = format!(
-      "{}\u{0}{}",
-      qualified_ident_key(ident),
-      self.state.data_location
-    );
-
     // self.state.is_colon_shortcut_present is only true when the ident is part of a
     // member key
     if !self.state.is_colon_shortcut_present {
       if let Some(r) = evaluation_rule_from_ident(&self.state, ident) {
-        // Check for recursion to prevent stack overflow
-        if self.state.visited_rules.contains(&visited_key) {
-          self.note_numeric_probe_recursion();
-          return self.record_numeric_cycle(
-            &visited_key,
-            format!("Recursive rule reference detected: {}", ident),
-          );
-        }
-
-        // Mark this rule as visited before recursing
-        self.state.visited_rules.insert(visited_key.clone());
-        let result = self.visit_rule(r);
-        // Remove the rule from visited set after processing
-        self.state.visited_rules.remove(&visited_key);
-
-        return result;
+        return self.visit_named_rule_path(ident, |validator| validator.visit_rule(r));
       }
 
       // A name may consist entirely of `/=` definitions (RFC 8610 Section
       // 2.2.2). Such a choice has no base rule for `rule_from_ident` to find.
       if !type_choice_types_from_ident(self.state.cddl, ident).is_empty() {
-        if self.state.visited_rules.contains(&visited_key) {
-          self.note_numeric_probe_recursion();
-          return self.record_numeric_cycle(
-            &visited_key,
-            format!("Recursive rule reference detected: {}", ident),
-          );
-        }
-
-        self.state.visited_rules.insert(visited_key.clone());
-        let result = self.visit_named_type_choice(ident);
-        self.state.visited_rules.remove(&visited_key);
-
-        return result;
+        return self
+          .visit_named_rule_path(ident, |validator| validator.visit_named_type_choice(ident));
       }
     }
 

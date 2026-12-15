@@ -726,6 +726,9 @@ pub fn unwrap_rule_from_ident<'a>(cddl: &'a CDDL, ident: &Identifier) -> Option<
 #[cfg(any(feature = "json", feature = "cbor"))]
 const MAP_UNWRAP_MARKER: &str = "#map-unwrap\0";
 
+#[cfg(any(feature = "json", feature = "cbor"))]
+const MAX_ACTIVE_MAP_RULE_CALLS: usize = 64;
+
 const INLINE_UNWRAP: &str = "#inline-unwrap\0";
 
 #[cfg(any(feature = "json", feature = "cbor"))]
@@ -1874,32 +1877,18 @@ fn substitute_type2_params<'a>(
       ..
     } if generic_args.is_none() => {
       if let Some(arg) = param_binding(bindings, ident) {
-        if let (
-          None,
-          Type2::Typename {
-            ident: bound,
-            generic_args: args,
-            ..
-          },
-        ) = (&arg.operator, &arg.type2)
-        {
-          *ident = bound.clone();
-          *generic_args = args.clone();
-        } else {
-          // Carry the bound operand without replacing the entry's occurrence
-          // or resolving the parameter name in the surrounding global scope.
-          *ident = Identifier::from(INLINE_UNWRAP);
-          *generic_args = Some(GenericArgs {
-            args: vec![GenericArg {
-              arg: Box::new(arg.clone()),
-              #[cfg(feature = "ast-comments")]
-              comments_before_type: None,
-              #[cfg(feature = "ast-comments")]
-              comments_after_type: None,
-            }],
-            ..GenericArgs::default()
-          });
-        }
+        // Named operands also need the unwrap resolver, not ordinary type validation.
+        *ident = Identifier::from(INLINE_UNWRAP);
+        *generic_args = Some(GenericArgs {
+          args: vec![GenericArg {
+            arg: Box::new(arg.clone()),
+            #[cfg(feature = "ast-comments")]
+            comments_before_type: None,
+            #[cfg(feature = "ast-comments")]
+            comments_after_type: None,
+          }],
+          ..GenericArgs::default()
+        });
       }
     }
     Type2::Typename {
