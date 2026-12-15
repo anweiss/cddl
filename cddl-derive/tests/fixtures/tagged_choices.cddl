@@ -53,3 +53,8 @@ legacy-date-or-int = tdate / int
 ordered-key-map = { * tdate => int, * text-or-tagged => int }
 bare-pair = [uint, tstr]
 tagged-or-bare-array = #6.100(bare-pair) / bare-pair
+tagged-record = #6.100({ value: tdate }) / tstr
+numeric-record = { v: float, key: tstr } / { v: uint, key: tstr }
+float-pair = [float, tdate]
+uint-pair = [uint, tdate]
+numeric-pair = float-pair / uint-pair

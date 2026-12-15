@@ -1084,7 +1084,7 @@ pub fn generate_rust_code_for_rule_from_ast(
   let mut matching = find_type_def(type_defs, &rust_rule_name, rule_name)?;
   let mut output = String::new();
   let emit_name = output_name.unwrap_or(&rust_rule_name);
-  let tag_mod = single_tag_module(emit_name, opts);
+  let tag_mod = single_tag_module(emit_name);
   let epoch_type = format!("{tag_mod}::Epoch");
   let replacements = BTreeMap::from([(EPOCH_TYPE.into(), epoch_type.clone())]);
   for def in std::iter::once(&mut matching)
@@ -1286,15 +1286,8 @@ fn render_single_type(
   Ok(())
 }
 
-fn single_tag_module(emit_name: &str, opts: &CodegenOptions) -> String {
-  let suffix = if opts.fundamental_aliases {
-    emit_name
-      .strip_prefix("r#")
-      .unwrap_or(emit_name)
-      .to_string()
-  } else {
-    to_snake_case(emit_name)
-  };
+fn single_tag_module(emit_name: &str) -> String {
+  let suffix = emit_name.strip_prefix("r#").unwrap_or(emit_name);
   format!("{TAG_HELPER_MOD}_{suffix}")
 }
 
@@ -2035,7 +2028,7 @@ impl<'a, 'b> GroupLowerer<'a, 'b> {
     source_rule: &str,
   ) -> Result<RustEnumVariant, CodegenError> {
     let mut variant = type_choice_to_variant(choice, self.comments, self.opts)?;
-    if let Type2::Map { group, .. } = &choice.type1.type2 {
+    if let Some((group, tag)) = Self::inline_choice_map(&choice.type1.type2) {
       let payload = self.helper_name(parent);
       let fields = self.fields(group, &payload, source_rule)?;
       self.helpers.push(RustTypeDef::Struct {
@@ -2044,10 +2037,32 @@ impl<'a, 'b> GroupLowerer<'a, 'b> {
         doc: Vec::new(),
         deny_unknown_fields: true,
       });
-      variant.inner_type = Some(payload);
+      variant.inner_type = Some(match tag.filter(|_| self.opts.preserve_tag_names) {
+        Some(tag) => format!("__CddlExplicitTag{tag}<{payload}>"),
+        None => payload,
+      });
       variant.inline_payload = true;
     }
     Ok(variant)
+  }
+
+  fn inline_choice_map<'c>(ty: &'c Type2<'b>) -> Option<(&'c Group<'b>, Option<u64>)> {
+    match ty {
+      Type2::Map { group, .. } => Some((group, None)),
+      Type2::TaggedData {
+        tag: Some(tag), t, ..
+      } => {
+        let tag = tag.as_literal()?;
+        let [inner] = t.type_choices.as_slice() else {
+          return None;
+        };
+        match (&inner.type1.type2, &inner.type1.operator) {
+          (Type2::Map { group, .. }, None) => Some((group, Some(tag))),
+          _ => None,
+        }
+      }
+      _ => None,
+    }
   }
 
   fn new(
@@ -3079,30 +3094,57 @@ fn render_tag_helpers(
 
       pub(super) struct CborChoiceBudget;
 
+      #[derive(PartialEq, Eq, PartialOrd, Ord)]
+      enum ChoiceWire<'a> {
+          Integer(i128),
+          Float(u64),
+          Bytes(&'a [u8]),
+          Text(&'a str),
+          Bool(bool),
+          Null,
+          Tag(u64, Box<Self>),
+          Array(Vec<Self>),
+          Map(Vec<(Self, Self)>),
+      }
+
+      impl<'a> ChoiceWire<'a> {
+          fn from_value(value: &'a ciborium::Value) -> Option<Self> {
+              use ciborium::Value;
+              Some(match value {
+                  Value::Integer(value) => Self::Integer(i128::from(*value)),
+                  Value::Float(value) => Self::Float(value.to_bits()),
+                  Value::Bytes(value) => Self::Bytes(value),
+                  Value::Text(value) => Self::Text(value),
+                  Value::Bool(value) => Self::Bool(*value),
+                  Value::Null => Self::Null,
+                  Value::Tag(tag, inner) => Self::Tag(*tag, Box::new(Self::from_value(inner)?)),
+                  Value::Array(values) => {
+                      Self::Array(values.iter().map(Self::from_value).collect::<Option<_>>()?)
+                  }
+                  Value::Map(values) => {
+                      // Map entry order is not part of CBOR value identity.
+                      let mut entries = values.iter().map(|(key, value)| {
+                          Some((Self::from_value(key)?, Self::from_value(value)?))
+                      }).collect::<Option<Vec<_>>>()?;
+                      entries.sort_unstable();
+                      Self::Map(entries)
+                  }
+                  _ => return None,
+              })
+          }
+      }
+
       #[allow(dead_code)]
       pub(super) fn same_choice_wire<T: serde::Serialize>(
           value: &ciborium::Value,
           candidate: &T,
-          has_outer_tag: bool,
       ) -> bool {
-          use ciborium::Value;
-          if !has_outer_tag && matches!(value, Value::Array(_) | Value::Map(_)) {
-              return true;
-          }
-          let Ok(serialized) = Value::serialized(candidate) else {
+          let Ok(serialized) = ciborium::Value::serialized(candidate) else {
               return false;
           };
-          let (mut original, mut actual) = (value, &serialized);
-          while let (Value::Tag(a, inner_a), Value::Tag(b, inner_b)) = (original, actual) {
-              if a != b {
-                  return false;
-              }
-              (original, actual) = (inner_a, inner_b);
-          }
-          match (original, actual) {
-              (Value::Array(_), Value::Array(_)) | (Value::Map(_), Value::Map(_)) => true,
-              (Value::Float(a), Value::Float(b)) => a.to_bits() == b.to_bits(),
-              _ => original == actual,
+          match (ChoiceWire::from_value(value), ChoiceWire::from_value(&serialized)) {
+              (Some(original), Some(actual)) => original == actual,
+              _ => false,
           }
       }
 
@@ -4907,13 +4949,12 @@ fn render_cbor_payload_arm(
     "            if {guard} {{ if let Ok(v) = value.deserialized::<{ty}>() {{"
   )?;
   if checks_native_choice(variant) {
-    let has_outer_tag = !variant.wire_tags.tags.is_empty() || choice_wire_tag(variant).is_some();
     writeln!(
       output,
       "                let candidate = Self::{}({payload});",
       variant.name
     )?;
-    writeln!(output, "                if {tag_mod}::same_choice_wire(&value, &candidate, {has_outer_tag}) {{ return Ok(candidate); }}")?;
+    writeln!(output, "                if {tag_mod}::same_choice_wire(&value, &candidate) {{ return Ok(candidate); }}")?;
     writeln!(
       output,
       "                if fallback.is_none() {{ fallback = Some(candidate); }}"
@@ -4935,7 +4976,7 @@ fn cbor_choice_guard(
   has_tagged_branch: bool,
   allow_bare_tagged: bool,
 ) -> String {
-  if group_choice || variant.inline_payload {
+  if group_choice || (variant.inline_payload && choice_wire_tag(variant).is_none()) {
     return "matches!(value, ciborium::Value::Map(_))".into();
   }
   if !has_tagged_branch {

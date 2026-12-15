@@ -15,6 +15,13 @@ struct ScopedNested;
 #[cddl(path = "tests/fixtures/tagged_choices.cddl", rule = "named-key")]
 struct ScopedKey;
 
+#[cddl(path = "tests/fixtures/tagged_choices.cddl", rule = "tagged-record")]
+struct CasePair;
+
+#[allow(non_camel_case_types)]
+#[cddl(path = "tests/fixtures/tagged_choices.cddl", rule = "tagged-record")]
+struct case_pair;
+
 const DATE: &str = "2020-02-11T09:30:00Z";
 
 fn date() -> Value {
@@ -50,6 +57,44 @@ fn type_choices_keep_top_level_and_nested_tags() {
   let json = serde_json::json!({"value": DATE});
   let value: T = serde_json::from_value(json.clone()).unwrap();
   assert_eq!(serde_json::to_value(value).unwrap(), json);
+}
+
+#[test]
+fn tagged_anonymous_maps_keep_nested_tags_in_whole_and_scoped_output() {
+  let wire = Value::Tag(
+    100,
+    Box::new(Value::Map(vec![(Value::Text("value".into()), date())])),
+  );
+  assert!(matches!(round_trip::<TaggedRecord>(&wire), TaggedRecord::Tag100(v) if v.value == DATE));
+  assert!(matches!(round_trip::<CasePair>(&wire), CasePair::Tag100(v) if v.value == DATE));
+  assert!(matches!(round_trip::<case_pair>(&wire), case_pair::Tag100(v) if v.value == DATE));
+}
+
+#[test]
+fn native_container_choices_preserve_numeric_kinds_regardless_of_key_order() {
+  for integer in [1, 9_007_199_254_740_993u64] {
+    let array = Value::Array(vec![Value::Integer(integer.into()), date()]);
+    assert!(
+      matches!(round_trip::<NumericPair>(&array), NumericPair::UintPair(v) if v.0 == integer)
+    );
+    let wire = Value::Map(vec![
+      (Value::Text("key".into()), Value::Text("sample".into())),
+      (Value::Text("v".into()), Value::Integer(integer.into())),
+    ]);
+    let decoded: NumericRecord = ciborium::from_reader(to_cbor(&wire).as_slice()).unwrap();
+    assert!(matches!(decoded, NumericRecord::VKey2(ref v) if v.v == integer));
+    let reencoded: Value = ciborium::from_reader(to_cbor(&decoded).as_slice()).unwrap();
+    assert_eq!(
+      reencoded
+        .as_map()
+        .unwrap()
+        .iter()
+        .find(|(k, _)| k.as_text() == Some("v"))
+        .unwrap()
+        .1,
+      Value::Integer(integer.into())
+    );
+  }
 }
 
 #[test]
