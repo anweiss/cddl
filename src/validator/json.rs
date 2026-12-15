@@ -452,16 +452,16 @@ impl MapRuleDepth {
   }
 }
 
-struct MapReplayBudget {
+struct MapReplayBudget<'a> {
   limit: usize,
   remaining: AtomicUsize,
   unwrap_limit: OnceLock<&'static str>,
-  unwrap_work: MapUnwrapWork,
+  unwrap_work: MapUnwrapWork<'a>,
   #[cfg(test)]
   generic_input_copies: AtomicUsize,
 }
 
-impl MapReplayBudget {
+impl MapReplayBudget<'_> {
   fn new(limit: usize) -> Self {
     Self {
       limit,
@@ -548,7 +548,7 @@ pub struct JSONValidator<'a> {
   // preserves the native validator's Send/Sync traits.
   map_choice_search: Option<Arc<Mutex<MapChoiceSearch>>>,
   // Shared by child validators, deliberately excluded from speculative checkpoints.
-  map_replay_budget: Arc<MapReplayBudget>,
+  map_replay_budget: Arc<MapReplayBudget<'a>>,
   map_rule_depth: Arc<MapRuleDepth>,
 }
 
@@ -1691,7 +1691,13 @@ impl<'a> JSONValidator<'a> {
       if matched_before_coverage || !self.map_traversal_pruned() {
         self.validate_map_coverage(keys);
       }
-      if self.errors.len() == error_count {
+      let blocked = search
+        .lock()
+        .expect("map choice search lock")
+        .unwrap_diagnostics
+        .blocked
+        .is_some();
+      if self.errors.len() == error_count && !blocked {
         return Ok(());
       }
       for error in self.errors.drain(error_count..) {
@@ -1700,16 +1706,13 @@ impl<'a> JSONValidator<'a> {
         }
       }
       self.restore_map_checkpoint(checkpoint.clone());
-      if matched_before_coverage && has_unknown_key {
-        self.errors.extend(choice_errors);
-        return Ok(());
-      }
       let has_next = {
         let mut search = search.lock().expect("map choice search lock");
-        if search.advance() {
+        search.unwrap_diagnostics.fail_attempt();
+        if !(matched_before_coverage && has_unknown_key) && search.advance() {
           true
         } else {
-          for reason in search.unwrap_diagnostics.unresolved() {
+          if let Some(reason) = search.unwrap_diagnostics.failed {
             self.add_error(reason.into());
           }
           false
@@ -1831,8 +1834,8 @@ impl<'a> JSONValidator<'a> {
       return Ok(());
     }
     let Some(group) = target.group.as_deref() else {
-      if let Some(reason) = target.limit.filter(|_| min != 0) {
-        self.add_error(reason.into());
+      if let Some(reason) = target.limit {
+        self.record_unwrap_diagnostic(reason, false);
       }
       return Ok(());
     };
@@ -1852,34 +1855,34 @@ impl<'a> JSONValidator<'a> {
       .count()
       == MAX_MAP_UNWRAP_DEPTH
     {
-      let _ = self
-        .map_replay_budget
-        .unwrap_limit
-        .set(MAP_UNWRAP_DEPTH_ERROR);
-      self.add_error(MAP_UNWRAP_DEPTH_ERROR.into());
+      self.record_unwrap_diagnostic(MAP_UNWRAP_DEPTH_ERROR, false);
       return Ok(());
     }
     let _depth = self.enter_map_rule()?;
-    let scope = MapUnwrap::enter(&mut self.state, marker.clone());
+    let scope = MapUnwrap::enter(&mut self.state, marker);
     let result = self.visit_map_group_repetitions(min, max, |v| {
       let before = v.errors.len();
       v.visit_group(group)?;
       if let Some(reason) = target.limit {
-        let matched = v.errors.len() == before;
-        if let Some(search) = &v.map_choice_search {
-          search
-            .lock()
-            .expect("map choice search lock")
-            .unwrap_diagnostics
-            .record(&marker, reason, matched);
-        } else if !matched {
-          v.add_error(reason.into());
-        }
+        v.record_unwrap_diagnostic(reason, v.errors.len() == before);
       }
       Ok(())
     });
     scope.restore(&mut self.state);
     result
+  }
+
+  fn record_unwrap_diagnostic(&mut self, reason: &'static str, matched: bool) {
+    if let Some(search) = &self.map_choice_search {
+      search
+        .lock()
+        .expect("map choice search lock")
+        .unwrap_diagnostics
+        .record(reason, matched);
+    }
+    if !matched {
+      self.add_error(reason.into());
+    }
   }
 
   fn visit_zero_minimum_group<F>(&mut self, max: Option<usize>, visit: F) -> Result
@@ -2940,7 +2943,7 @@ impl<'a> JSONValidator<'a> {
                 }
                 return Ok(None);
               };
-              let result = self.seq_match_group(&group, elems, cursor, ctx);
+              let result = self.seq_match_group(group, elems, cursor, ctx);
               scope.restore(&mut self.state);
               if let Some(reason) = limit.filter(|_| matches!(result, Ok(None))) {
                 let _ = self.map_replay_budget.unwrap_limit.set(reason);
@@ -3337,7 +3340,7 @@ impl<'a> Visitor<'a, '_, Error> for JSONValidator<'a> {
     }
 
     // Map equality/inequality validation
-    if self.state.is_ctrl_map_equality {
+    if needs_map_entry_count(&self.state, g) {
       if let Some(t) = &self.state.ctrl {
         if let Value::Object(o) = self.json.as_ref() {
           let entry_counts = entry_counts_from_group(self.state.cddl, g);
@@ -4412,10 +4415,29 @@ impl<'a> Visitor<'a, '_, Error> for JSONValidator<'a> {
         generic_args,
         ..
       } => {
-        if let Some(value) =
-          inline_unwrap_operand(ident, generic_args.as_ref()).and_then(inline_unwrapped_value)
-        {
-          return self.visit_type(&value);
+        if let Some(operand) = inline_unwrap_operand(ident, generic_args.as_ref()) {
+          let resolved = self
+            .map_replay_budget
+            .unwrap_work
+            .resolve(
+              self.state.cddl,
+              ident,
+              std::slice::from_ref(operand),
+              MapUnwrapMode::Value,
+            )
+            .map_err(|reason| Error::from_validator(self, reason.into()))?;
+          if let Some(value) = &resolved.value {
+            let before = self.errors.len();
+            self.visit_type(value)?;
+            if let Some(reason) = resolved.limit.filter(|_| self.errors.len() > before) {
+              self.add_error(reason.into());
+            }
+            return Ok(());
+          }
+          if let Some(reason) = resolved.limit {
+            self.add_error(reason.into());
+            return Ok(());
+          }
         }
         // Per
         // https://github.com/w3c/did-spec-registries/pull/138#issuecomment-719739215,

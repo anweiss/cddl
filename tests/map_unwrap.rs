@@ -63,6 +63,14 @@ fn unwrap_contributes_members_to_the_outer_map() {
 }
 
 #[test]
+fn map_equality_counts_unwrapped_members() {
+  let schema = "r = { a: 1, b: 2 } .eq { ~members }\nmembers = { a: 1, b: 2 }";
+  check(schema, r#"{"a":1,"b":2}"#, true);
+  check(schema, r#"{"a":1}"#, false);
+  check(schema, r#"{"a":1,"b":3}"#, false);
+}
+
+#[test]
 fn open_and_alternative_unwrapped_maps_reuse_group_matching() {
   check(
     "r = { ~m }\nm = { a: tstr, * tstr => any }",
@@ -249,6 +257,25 @@ fn bound_array_unwrap_resolves_named_generic_alternatives() {
 }
 
 #[test]
+fn bound_unwrap_keeps_named_and_tagged_arms_in_value_and_sequence_positions() {
+  let schema =
+    "r = box<([int] / text / tagged<tstr>)>\nbox<T> = ~T\ntext = [tstr]\ntagged<T> = #6.100(T)";
+  check(schema, "[1]", true);
+  check(schema, r#"["s"]"#, true);
+  check(schema, r#""tagged payload""#, true);
+  check(schema, "true", false);
+
+  let sequence = schema.replace("box<T> = ~T", "box<T> = [~T, bool]");
+  for valid in ["[1,true]", r#"["s",true]"#] {
+    check(&sequence, valid, true);
+  }
+  check(&sequence, "[false,true]", false);
+
+  let tagged = "r = box<([int] / tagged<tstr>)>\nbox<T> = [~T, bool]\ntagged<T> = #6.100(T)";
+  check(tagged, r#"["tagged payload",true]"#, true);
+}
+
+#[test]
 fn bound_tag_unwrap_validates_the_payload() {
   for (operand, bare, tagged) in [
     ("#6.100(int)", &[1][..], &[0xd8, 100, 1][..]),
@@ -316,7 +343,7 @@ fn unwrap_reports_limited_search_only_when_no_alternative_matches() {
       "{}",
       error
     );
-    assert!(!error.contains("alias depth limit"), "{}", error);
+    assert!(error.contains("alias depth limit"), "{}", error);
   }
 }
 

@@ -33,13 +33,13 @@ pub type Result<T> = std::result::Result<(), Error<T>>;
 
 const MAX_MAP_UNWRAP_REPLAYS: usize = 4096;
 
-struct MapUnwrapBudget {
+struct MapUnwrapBudget<'a> {
   remaining: AtomicUsize,
   limit: OnceLock<&'static str>,
-  work: MapUnwrapWork,
+  work: MapUnwrapWork<'a>,
 }
 
-impl Default for MapUnwrapBudget {
+impl Default for MapUnwrapBudget<'_> {
   fn default() -> Self {
     Self {
       remaining: AtomicUsize::new(MAX_MAP_UNWRAP_REPLAYS),
@@ -292,7 +292,7 @@ pub struct CBORValidator<'a> {
   // must never determine whether a pair is available or accounted for.
   claimed_map_entries: Vec<usize>,
   map_unwrap_choices: Option<Arc<Mutex<MapUnwrapChoices>>>,
-  map_unwrap_budget: Arc<MapUnwrapBudget>,
+  map_unwrap_budget: Arc<MapUnwrapBudget<'a>>,
   // Direct non-repeating claims used by physical-pair allocation. Each claim
   // retains the member context needed for transactional reassignment.
   single_entry_claims: Vec<SingleMapEntryClaim<'a>>,
@@ -2278,8 +2278,8 @@ impl<'a> CBORValidator<'a> {
       return Ok(());
     }
     let Some(group) = target.group.as_deref() else {
-      if let Some(reason) = target.limit.filter(|_| min != 0) {
-        self.add_error(reason.into());
+      if let Some(reason) = target.limit {
+        self.record_unwrap_diagnostic(reason, false);
       }
       return Ok(());
     };
@@ -2299,30 +2299,33 @@ impl<'a> CBORValidator<'a> {
       .count()
       == MAX_MAP_UNWRAP_DEPTH
     {
-      let _ = self.map_unwrap_budget.limit.set(MAP_UNWRAP_DEPTH_ERROR);
-      self.add_error(MAP_UNWRAP_DEPTH_ERROR.into());
+      self.record_unwrap_diagnostic(MAP_UNWRAP_DEPTH_ERROR, false);
       return Ok(());
     }
-    let scope = MapUnwrap::enter(&mut self.state, marker.clone());
+    let scope = MapUnwrap::enter(&mut self.state, marker);
     let result = self.visit_map_group_with_occurrence(min, max, |v| {
       let before = v.errors.len();
       v.visit_group(group)?;
       if let Some(reason) = target.limit {
-        let matched = v.errors.len() == before;
-        if let Some(search) = &v.map_unwrap_choices {
-          search
-            .lock()
-            .expect("map unwrap choices lock")
-            .unwrap_diagnostics
-            .record(&marker, reason, matched);
-        } else if !matched {
-          v.add_error(reason.into());
-        }
+        v.record_unwrap_diagnostic(reason, v.errors.len() == before);
       }
       Ok(())
     });
     scope.restore(&mut self.state);
     result
+  }
+
+  fn record_unwrap_diagnostic(&mut self, reason: &'static str, matched: bool) {
+    if let Some(search) = &self.map_unwrap_choices {
+      search
+        .lock()
+        .expect("map unwrap choices lock")
+        .unwrap_diagnostics
+        .record(reason, matched);
+    }
+    if !matched {
+      self.add_error(reason.into());
+    }
   }
 
   fn visit_closed_group_entry<T: std::fmt::Debug + 'static>(
@@ -2632,7 +2635,7 @@ impl<'a> CBORValidator<'a> {
                 }
                 return Ok(None);
               };
-              let result = self.seq_match_group(&group, elems, cursor, ctx);
+              let result = self.seq_match_group(group, elems, cursor, ctx);
               scope.restore(&mut self.state);
               if let Some(reason) = limit.filter(|_| matches!(result, Ok(None))) {
                 let _ = self.map_unwrap_budget.limit.set(reason);
@@ -2845,7 +2848,7 @@ impl<'a> CBORValidator<'a> {
     }
 
     // Map equality/inequality validation
-    if self.state.is_ctrl_map_equality {
+    if needs_map_entry_count(&self.state, group) {
       if let Some(t) = &self.state.ctrl {
         if let Value::Map(m) = &self.cbor {
           let entry_counts = entry_counts_from_group(self.state.cddl, group);
@@ -2940,7 +2943,13 @@ impl<'a> CBORValidator<'a> {
       self.map_unwrap_choices = Some(search.clone());
       self.visit_group_choice(choice)?;
       self.map_unwrap_choices = checkpoint.map_unwrap_choices.clone();
-      if self.errors.is_empty() {
+      let blocked = search
+        .lock()
+        .expect("map unwrap choices lock")
+        .unwrap_diagnostics
+        .blocked
+        .is_some();
+      if self.errors.is_empty() && !blocked {
         parent_visible |= self.check_unclaimed_map_pairs(keys);
         if self.errors.is_empty() {
           return Ok(true);
@@ -2953,9 +2962,10 @@ impl<'a> CBORValidator<'a> {
           .filter(|error| seen.insert(error.clone())),
       );
       let mut choices = search.lock().expect("map unwrap choices lock");
+      choices.unwrap_diagnostics.fail_attempt();
       if !choices.advance() {
         self.errors = failures;
-        for reason in choices.unwrap_diagnostics.unresolved() {
+        if let Some(reason) = choices.unwrap_diagnostics.failed {
           self.add_error(reason.into());
         }
         return Ok(parent_visible && !choices.saw_unwrap);
@@ -4675,10 +4685,29 @@ where
         generic_args,
         ..
       } => {
-        if let Some(value) =
-          inline_unwrap_operand(ident, generic_args.as_ref()).and_then(inline_unwrapped_value)
-        {
-          return self.visit_type(&value);
+        if let Some(operand) = inline_unwrap_operand(ident, generic_args.as_ref()) {
+          let resolved = self
+            .map_unwrap_budget
+            .work
+            .resolve(
+              self.state.cddl,
+              ident,
+              std::slice::from_ref(operand),
+              MapUnwrapMode::Value,
+            )
+            .map_err(|reason| Error::from_validator(self, reason.into()))?;
+          if let Some(value) = &resolved.value {
+            let before = self.errors.len();
+            self.visit_type(value)?;
+            if let Some(reason) = resolved.limit.filter(|_| self.errors.len() > before) {
+              self.add_error(reason.into());
+            }
+            return Ok(());
+          }
+          if let Some(reason) = resolved.limit {
+            self.add_error(reason.into());
+            return Ok(());
+          }
         }
         // Per
         // https://github.com/w3c/did-spec-registries/pull/138#issuecomment-719739215,
