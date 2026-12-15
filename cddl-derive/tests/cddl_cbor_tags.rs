@@ -68,7 +68,7 @@ fn mixed_and_optional_tagged_fields_round_trip() {
   let r = TaggedRecord {
     created: "2020-01-01T00:00:00Z".to_string(),
     link: "https://example.com".to_string(),
-    epoch: 1577836800,
+    epoch: 1577836800.into(),
     optional_link: Some("https://example.org".to_string()),
   };
 
@@ -96,4 +96,67 @@ fn untagged_input_is_still_accepted() {
 
   let decoded: TdateRecord = ciborium::from_reader(buf.as_slice()).unwrap();
   assert_eq!(decoded.value, "2020-01-01T00:00:00Z");
+}
+
+#[test]
+fn undefined_is_lossy_through_serde_unit() {
+  use cddl_codegen_rust::cddl::validator::validate_cbor_from_slice;
+
+  let schema = "undefined-record = { value: undefined }";
+  let mut wire = [0xa1, 0x65, b'v', b'a', b'l', b'u', b'e', 0xf7];
+  validate_cbor_from_slice(schema, &wire, None).unwrap();
+  let decoded: UndefinedRecord = ciborium::from_reader(wire.as_slice()).unwrap();
+
+  let encoded = to_cbor(&decoded);
+  *wire.last_mut().unwrap() = 0xf6;
+  assert_eq!(encoded, wire);
+  assert!(validate_cbor_from_slice(schema, &encoded, None).is_err());
+}
+
+#[test]
+fn epochs_preserve_integer_and_fractional_wire_values() {
+  use cddl_codegen_rust::cddl::validator::validate_cbor_from_slice;
+
+  mod scoped {
+    pub type EpochSeconds = super::EpochSeconds;
+
+    #[cddl_derive::cddl(
+      path = "tests/fixtures/cbor_tags.cddl",
+      rule = "time-record",
+      fundamental_aliases = true
+    )]
+    pub struct DirectTime;
+
+    #[cddl_derive::cddl(
+      path = "tests/fixtures/cbor_tags.cddl",
+      rule = "aliased-times",
+      fundamental_aliases = true
+    )]
+    pub struct ScopedTime;
+  }
+
+  let schema = "time-record = { t: time }";
+  for (wire, json) in [
+    (&[0xa1, 0x61, b't', 0xc1, 0x20][..], r#"{"t":-1}"#),
+    (
+      &[0xa1, 0x61, b't', 0xc1, 0xf9, 0x3e, 0x00][..],
+      r#"{"t":1.5}"#,
+    ),
+  ] {
+    validate_cbor_from_slice(schema, wire, None).unwrap();
+    let direct: TimeRecord = ciborium::from_reader(wire).unwrap();
+    let aliased: AliasedTimes = ciborium::from_reader(wire).unwrap();
+    let scoped: scoped::ScopedTime = ciborium::from_reader(wire).unwrap();
+    let scoped_direct: scoped::DirectTime = ciborium::from_reader(wire).unwrap();
+    for encoded in [
+      to_cbor(&direct),
+      to_cbor(&aliased),
+      to_cbor(&scoped),
+      to_cbor(&scoped_direct),
+    ] {
+      assert_eq!(encoded, wire);
+      validate_cbor_from_slice(schema, &encoded, None).unwrap();
+    }
+    assert_eq!(serde_json::to_string(&direct).unwrap(), json);
+  }
 }

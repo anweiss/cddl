@@ -4,6 +4,41 @@ use serde_json::json;
 cddl_typegen!("tests/fixtures/group_inclusions.cddl");
 
 #[test]
+fn numeric_choices_preserve_integer_keys_and_byte_strings() {
+  for wire in [
+    &[0xa0][..],
+    &[0xa2, 1, 0x20, 5, 0x41, 0xaa],
+    &[0xa2, 1, 0x20, 6, 0x41, 0xaa],
+  ] {
+    let item: NumericChoice = ciborium::from_reader(wire).unwrap();
+    let mut encoded = Vec::new();
+    ciborium::into_writer(&item, &mut encoded).unwrap();
+    assert_eq!(
+      ciborium::from_reader::<ciborium::Value, _>(encoded.as_slice()).unwrap(),
+      ciborium::from_reader::<ciborium::Value, _>(wire).unwrap()
+    );
+  }
+  assert!(ciborium::from_reader::<NumericChoice, _>(&[0xa2, 5, 0x40, 6, 0x40][..]).is_err());
+  assert!(ciborium::from_reader::<OptionalNumericPair, _>(&[0xa1, 5, 0x40][..]).is_err());
+}
+
+#[test]
+fn text_and_integer_keys_with_the_same_spelling_route_separately() {
+  for wire in [
+    &[0xa2, 0x61, b'5', 0x61, b'x', 5, 0x40][..],
+    &[0xa2, 0x61, b'5', 0x61, b'x', 0x20, 0x40],
+  ] {
+    let item: MixedKeys = ciborium::from_reader(wire).unwrap();
+    let mut encoded = Vec::new();
+    ciborium::into_writer(&item, &mut encoded).unwrap();
+    assert_eq!(
+      ciborium::from_reader::<ciborium::Value, _>(encoded.as_slice()).unwrap(),
+      ciborium::from_reader::<ciborium::Value, _>(wire).unwrap()
+    );
+  }
+}
+
+#[test]
 fn included_group_entries_are_flat_and_keep_optionality() {
   let absent: Item = serde_json::from_value(json!({"a": 1})).unwrap();
   assert_eq!(absent.d, None);

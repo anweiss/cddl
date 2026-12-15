@@ -103,7 +103,8 @@
 //! |---|---|
 //! | `bool`, `true`, `false` | `bool` |
 //! | `uint`, `unsigned` | `u64` |
-//! | `int`, `integer`, `nint`, `time` | `i64` |
+//! | `int`, `integer`, `nint` | `i64` |
+//! | `time` | generated `Epoch` enum preserving integer and floating-point values; `i64` and `f64` convert via `.into()` |
 //! | `float16`, `float32`, `float64`, `float16-32`, `float32-64`, `float`, `number` | `f64` |
 //! | `tstr`, `text`, `tdate`, `uri`, `b64url`, `b64legacy`, `regexp` | `String` |
 //! | `bstr`, `bytes`, `biguint`, `bignint`, `bigint` | `Vec<u8>` |
@@ -148,6 +149,12 @@
 //! annotations through these aliases and their chains, just as for
 //! user-defined aliases; the same downstream serde dependencies apply.
 //!
+//! Unlike `null` and `nil`, `undefined` is a lossy mapping: Serde has no
+//! undefined value and ciborium writes `()` as CBOR null (`0xf6`), not
+//! undefined (`0xf7`). To produce undefined, encode simple value 23 with a
+//! lower-level CBOR encoder (for example `ciborium-ll`) rather than using the
+//! generated type's `Serialize` implementation.
+//!
 //! # Enums of string literals
 //!
 //! A rule whose choices are all string literals (`kind = "a" / "b"`) is a
@@ -189,7 +196,12 @@
 //! |---|---|---|
 //! | `bstr` / `bytes` | `Vec<u8>` annotated with `#[serde_as(as = "serde_with::Bytes")]` | `serde_with` (feature `macros`) |
 //! | `tdate`, `time`, `uri`, `b64url`, `b64legacy`, `regexp` | the inner type plus a CBOR tag serde helper | `ciborium` |
+//! | Choices with anonymous map alternatives | typed map payloads and CBOR choice buffering | `ciborium` |
+//! | Optional groups or group choices with integer literal keys | routed CBOR map entries preserving integer keys | `ciborium` |
 //! | `any` | `serde_json::Value` | `serde_json` |
+//!
+//! Generated CBOR paths require `ciborium` at compile time, even in
+//! applications that only use JSON.
 //!
 //! `bstr` needs `serde_with` because serde encodes a bare `Vec<u8>` as an array
 //! of integers rather than as a CBOR byte string (major type 2). See

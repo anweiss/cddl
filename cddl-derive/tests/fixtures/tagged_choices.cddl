@@ -1,0 +1,60 @@
+t = tdate / { "value": tdate }
+
+item = {
+  "a": tstr,
+  (exact-group // range-group),
+}
+
+exact-group = ( ? "when": tdate )
+range-group = ( ? "start": tdate )
+
+date-alias = tdate
+mixed = "never" / date-alias / uri
+explicit-choice = #6.37(bstr) / tstr
+text-or-tagged = tdate / tstr
+
+inner = tdate / uri
+inner-alias = inner
+nested = inner-alias / time / tstr
+recursive-choice = { next: recursive-ref } / null
+recursive-ref = recursive-target / int
+recursive-target = recursive-choice
+epoch-map = { version: uint, * time => tstr }
+
+nullable = (tdate / null) / int
+instant = time
+named-key = instant / tstr
+d = int
+named-d = "none" / d / tdate
+choice-map = { * named-key => tstr, * d => tstr }
+tuple-map = { * [tdate, uint] => tstr }
+tag-or-any = any / tdate
+tuple-node = { next: pair / null }
+pair = [tuple-node, tstr]
+list-node = { next: list-children }
+list-children = [* list-node]
+
+integer-node = { 0 => integer-pair / null }
+integer-pair = [integer-node, tdate]
+selected = inner
+boxed-choice = selected / time
+bare-or-any = text-or-tagged / any
+date-or-int = tdate / int
+number-or-any = date-or-int / any
+nullable-or-any = (tdate / null) / any
+literal-or-any = "auto" / any
+
+tagged-pair = [tdate, uint]
+pair-or-text = tagged-pair / tstr
+epoch-or-uint = time / uint
+number-choice = float / epoch-or-uint
+nested-bare-choice = date-or-int / text-or-tagged
+legacy-date-or-int = tdate / int
+ordered-key-map = { * tdate => int, * text-or-tagged => int }
+bare-pair = [uint, tstr]
+tagged-or-bare-array = #6.100(bare-pair) / bare-pair
+tagged-record = #6.100({ value: tdate }) / tstr
+numeric-record = { v: float, key: tstr } / { v: uint, key: tstr }
+float-pair = [float, tdate]
+uint-pair = [uint, tdate]
+numeric-pair = float-pair / uint-pair
