@@ -147,7 +147,7 @@ requires undefined, use a lower-level CBOR encoder that writes simple value 23
 round trip. Use `.into()` on an existing `i64` or `f64` to initialize a field.
 Generated fields write CBOR tag 1. CBOR integers retain their full range.
 JSON rejects integers outside `i64::MIN` through `u64::MAX` instead of rounding
-them, and rejects floats in the range where a rounded integer is ambiguous.
+them. It also rejects non-finite floats and floats that could be rounded integers.
 For map keys, non-negative `Int` and `Uint` values compare equal. Floats
 compare by their binary representation and remain distinct from integers.
 

@@ -183,11 +183,26 @@ fn epoch_json_rejects_out_of_range_integers_instead_of_rounding() {
   ] {
     assert!(serde_json::from_str::<TimeRecord>(json).is_err());
   }
+
   for json in [
     r#"{"t":-9223372036854775808}"#,
     r#"{"t":18446744073709551615}"#,
   ] {
     let record = serde_json::from_str::<TimeRecord>(json).unwrap();
     assert_eq!(serde_json::to_string(&record).unwrap(), json);
+  }
+}
+
+#[test]
+fn epoch_json_rejects_nonfinite_values_instead_of_emitting_null() {
+  use cddl_codegen_rust::cddl::codegen::Epoch;
+
+  for value in [f64::NAN, f64::INFINITY, f64::NEG_INFINITY] {
+    let record = TimeRecord {
+      t: Epoch::Float(value),
+    };
+    assert!(serde_json::to_string(&record).is_err());
+    let decoded = ciborium::from_reader::<TimeRecord, _>(to_cbor(&record).as_slice()).unwrap();
+    assert!(matches!(decoded.t, Epoch::Float(v) if !v.is_finite()));
   }
 }

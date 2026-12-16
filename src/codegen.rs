@@ -55,8 +55,8 @@ impl From<f64> for Epoch {
   }
 }
 
-fn ambiguous_human_epoch_float(value: f64) -> bool {
-  value <= i64::MIN as f64 || value >= u64::MAX as f64
+fn unsupported_human_epoch_float(value: f64) -> bool {
+  !value.is_finite() || value <= i64::MIN as f64 || value >= u64::MAX as f64
 }
 
 impl serde::Serialize for Epoch {
@@ -64,7 +64,7 @@ impl serde::Serialize for Epoch {
     if serializer.is_human_readable() {
       let unsupported = match self {
         Self::Int(value) => *value < i128::from(i64::MIN) || *value > i128::from(u64::MAX),
-        Self::Float(value) => ambiguous_human_epoch_float(*value),
+        Self::Float(value) => unsupported_human_epoch_float(*value),
         Self::Uint(_) => false,
       };
       if unsupported {
@@ -111,8 +111,10 @@ impl<'de> serde::Deserialize<'de> for Epoch {
       }
 
       fn visit_f64<E: serde::de::Error>(self, value: f64) -> Result<Epoch, E> {
-        if self.human_readable && ambiguous_human_epoch_float(value) {
-          return Err(E::custom("epoch number could be a rounded JSON integer"));
+        if self.human_readable && unsupported_human_epoch_float(value) {
+          return Err(E::custom(
+            "epoch number is non-finite or could be a rounded JSON integer",
+          ));
         }
         Ok(Epoch::Float(value))
       }
