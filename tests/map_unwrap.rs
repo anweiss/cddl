@@ -479,6 +479,25 @@ fn repeating_unwrapped_cbor_table_leaves_nonmatching_pairs_for_siblings() {
 }
 
 #[test]
+fn bounded_cbor_repetitions_can_reassign_pairs_to_required_siblings() {
+  for (entry, rules) in [
+    ("2*2 ~row", "\nrow = { tstr => int }"),
+    ("*2 ~row", "\nrow = { tstr => int }"),
+    ("*2 (tstr => int,)", ""),
+    ("*2 row<int>", "\nrow<T> = (tstr => T,)"),
+  ] {
+    let schema = format!("r = {{ {entry}, a: int }}{rules}");
+    for (pairs, valid) in [
+      (r#"{"a":1,"b":2,"c":3}"#, true),
+      (r#"{"a":1,"b":2,"c":3,"d":4}"#, false),
+    ] {
+      let [_, cbor] = results(&schema, pairs);
+      assert_eq!(cbor.is_ok(), valid, "{schema} with {pairs}: {cbor:?}");
+    }
+  }
+}
+
+#[test]
 fn unwrap_resolves_named_type_extensions() {
   for schema in [
     "r = { ~m }\nm = { a: tstr }\nm /= {}",

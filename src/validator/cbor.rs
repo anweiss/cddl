@@ -324,6 +324,7 @@ pub struct CBORValidator<'a> {
   map_pair_limits: HashMap<usize, &'static str>,
   omitted_map_limit: Option<&'static str>,
   complete_map_choices: bool,
+  repeating_map_group: bool,
   map_unwrap_choices: Option<Arc<Mutex<MapUnwrapChoices>>>,
   map_unwrap_budget: Arc<MapUnwrapBudget<'a>>,
   // Direct non-repeating claims used by physical-pair allocation. Each claim
@@ -507,6 +508,7 @@ impl<'a> CBORValidator<'a> {
       map_pair_limits: HashMap::new(),
       omitted_map_limit: None,
       complete_map_choices: false,
+      repeating_map_group: false,
       map_unwrap_choices: None,
       map_unwrap_budget: Arc::default(),
       single_entry_claims: Vec::new(),
@@ -538,6 +540,7 @@ impl<'a> CBORValidator<'a> {
       map_pair_limits: HashMap::new(),
       omitted_map_limit: None,
       complete_map_choices: false,
+      repeating_map_group: false,
       map_unwrap_choices: None,
       map_unwrap_budget: Arc::default(),
       single_entry_claims: Vec::new(),
@@ -569,6 +572,7 @@ impl<'a> CBORValidator<'a> {
       map_pair_limits: HashMap::new(),
       omitted_map_limit: None,
       complete_map_choices: false,
+      repeating_map_group: false,
       map_unwrap_choices: None,
       map_unwrap_budget: Arc::default(),
       single_entry_claims: Vec::new(),
@@ -600,6 +604,7 @@ impl<'a> CBORValidator<'a> {
       map_pair_limits: HashMap::new(),
       omitted_map_limit: None,
       complete_map_choices: false,
+      repeating_map_group: false,
       map_unwrap_choices: None,
       map_unwrap_budget: Arc::default(),
       single_entry_claims: Vec::new(),
@@ -2504,6 +2509,7 @@ impl<'a> CBORValidator<'a> {
     F: FnMut(&mut Self) -> visitor::Result<Error<T>>,
   {
     let prior_occurrence = self.state.occurrence;
+    let prior_repetition = self.repeating_map_group;
     let mut matched = 0;
     while max.is_none_or(|max| matched < max) {
       if !self.charge_map_unwrap_pass(matched < min) {
@@ -2513,7 +2519,9 @@ impl<'a> CBORValidator<'a> {
       let prior_block = self.unwrap_block();
       // Repetition applies to the group as a whole, not its individual keys.
       self.state.occurrence = None;
+      self.repeating_map_group = prior_repetition || max != Some(1);
       let result = visit(self);
+      self.repeating_map_group = prior_repetition;
       self.state.occurrence = prior_occurrence;
       result?;
       if self.errors.len() > checkpoint.errors.len() {
@@ -2591,7 +2599,7 @@ impl<'a> CBORValidator<'a> {
     }
     let scope = MapUnwrap::enter(&mut self.state, marker);
     let result = if let (Some(occur), Some(member)) = (
-      occurrence.filter(|_| max != Some(1)),
+      occurrence.filter(|_| max.is_none()),
       Self::single_repeatable_map_member(group),
     ) {
       let prior_occurrence = self.state.occurrence.take();
@@ -2698,6 +2706,9 @@ impl<'a> CBORValidator<'a> {
       {
         return self.visit_choice_key_entry::<T>(ge, key_type, &alternatives, is_cut);
       }
+      if self.repeating_map_group && Self::is_repeatable_map_member(entry) {
+        return self.visit_one_complete_map_pair(ge);
+      }
     }
     if let GroupEntry::TypeGroupname { ge, .. } = entry {
       if matches!(self.cbor, Value::Map(_)) {
@@ -2761,7 +2772,7 @@ impl<'a> CBORValidator<'a> {
     let (min, max) = occurrence_bounds(Some(occur.occur));
     if !matches!(self.cbor, Value::Map(_))
       || min != 0
-      || max == Some(1)
+      || max.is_some()
       || !group_choice_alternates_from_ident(self.state.cddl, &entry.name).is_empty()
     {
       return None;
@@ -2814,6 +2825,25 @@ impl<'a> CBORValidator<'a> {
     self.visit_group_entry(&member)
   }
 
+  fn visit_one_complete_map_pair<T: std::fmt::Debug + 'static>(
+    &mut self,
+    member: &ValueMemberKeyEntry<'a>,
+  ) -> visitor::Result<Error<T>>
+  where
+    cbor::Error<T>: From<cbor::Error<std::io::Error>>,
+  {
+    // Use the candidate matcher to find one complete pair and record a movable claim.
+    let prior = self.state.occurrence.replace(Occur::Exact {
+      lower: Some(1),
+      upper: Some(1),
+      #[cfg(feature = "ast-span")]
+      span: Default::default(),
+    });
+    let result = self.visit_value_member_key_entry(member);
+    self.state.occurrence = prior;
+    result
+  }
+
   fn visit_generic_group_reference<T: std::fmt::Debug + 'static>(
     &mut self,
     entry: &TypeGroupnameEntry<'a>,
@@ -2845,6 +2875,7 @@ impl<'a> CBORValidator<'a> {
 
     cv.state.data_location = self.state.data_location.clone();
     cv.map_unwrap_choices = self.map_unwrap_choices.clone();
+    cv.repeating_map_group = self.repeating_map_group;
     cv.state.eval_generic_rule = Some(entry.name.ident);
     cv.state.is_multi_type_choice = self.state.is_multi_type_choice;
     cv.state.is_multi_group_choice = self.state.is_multi_group_choice;
@@ -6113,7 +6144,7 @@ where
       return walk_inline_group_entry(self, occur, g);
     }
     if let (Some(occurrence), Some(member)) = (
-      occur.filter(|_| max != Some(1)),
+      occur.filter(|_| max.is_none()),
       Self::single_repeatable_map_member(g),
     ) {
       return self.visit_repeating_map_member(member, Some(occurrence));
