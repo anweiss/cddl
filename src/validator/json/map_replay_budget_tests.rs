@@ -18,6 +18,16 @@ fn value_unwrap_budget_does_not_skip_a_later_choice() {
     ("item<wrapped> / bool", serde_json::json!(true), false),
     ("[item<wrapped> // uint]", serde_json::json!([true]), true),
     ("[item<wrapped> // bool]", serde_json::json!([true]), false),
+    (
+      "[? [item<wrapped>], any, uint]",
+      serde_json::json!([[true], false]),
+      true,
+    ),
+    (
+      "[? [item<wrapped>], any]",
+      serde_json::json!([[true]]),
+      false,
+    ),
   ] {
     let schema = format!("root = {root}\nitem<T> = ~T\nwrapped = #6.100(uint)");
     let cddl = cddl_from_pest_str(&schema).unwrap();

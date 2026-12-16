@@ -986,6 +986,9 @@ impl<'a> CBORValidator<'a> {
   where
     cbor::Error<T>: From<cbor::Error<std::io::Error>>,
   {
+    if self.state.is_member_key && matches!(self.cbor, Value::Map(_)) {
+      return self.validate_map_inequality_key::<T>(target, controller);
+    }
     let mut target_validator = self.clone();
     target_validator.errors.clear();
     target_validator.state.ctrl = None;
@@ -1009,6 +1012,61 @@ impl<'a> CBORValidator<'a> {
       .find_map(|e| map_unwrap_limit_reason(&e.reason))
     {
       self.add_error(reason.into());
+    }
+    Ok(())
+  }
+
+  fn validate_map_inequality_key<T: std::fmt::Debug + 'static>(
+    &mut self,
+    target: &Type2<'a>,
+    controller: &Type2<'a>,
+  ) -> visitor::Result<Error<T>>
+  where
+    cbor::Error<T>: From<cbor::Error<std::io::Error>>,
+  {
+    let Value::Map(entries) = &self.cbor else {
+      return Ok(());
+    };
+    let (min, max) = occurrence_bounds(self.state.occurrence);
+    let mut candidates = Vec::new();
+    let mut incomplete = None;
+    for (index, (key, value)) in entries.iter().enumerate() {
+      if !matches!(key, Value::Map(_))
+        || !Self::is_unconsumed_map_entry(index, &self.claimed_map_entries)
+      {
+        continue;
+      }
+      let mut probe = self.new_with_recursion_state(key.clone());
+      probe.state.data_location = key_probe_location(&self.state.data_location, key);
+      probe.validate_map_inequality::<T>(target, controller)?;
+      if probe.errors.is_empty() {
+        if max == Some(1) {
+          let entry = (index, key.clone(), value.clone());
+          self.claim_single_map_entry(Some(entry), false);
+          return Ok(());
+        }
+        candidates.push(index);
+      } else {
+        incomplete = incomplete.or_else(|| {
+          probe
+            .errors
+            .iter()
+            .find_map(|e| map_unwrap_limit_reason(&e.reason))
+        });
+      }
+    }
+    if let Some(reason) = incomplete {
+      self.record_unwrap_diagnostic(reason, candidates.len() < min);
+    }
+    if max != Some(1) {
+      self.map_entry_candidates = Some(candidates);
+    } else if min != 0 {
+      self.add_error(format!(
+        "map requires entry key matching {} .ne {}",
+        target, controller
+      ));
+    } else {
+      self.claim_single_map_entry(None, true);
     }
     Ok(())
   }
@@ -6934,11 +6992,18 @@ mod tests {
   fn value_unwrap_budget_does_not_skip_a_later_choice() {
     let boolean = Value::Bool(true);
     let array = Value::Array(vec![boolean.clone()]);
+    let nested = Value::Array(vec![array.clone()]);
     for (root, input, incomplete) in [
       ("item<wrapped>", boolean.clone(), true),
       ("item<wrapped> / bool", boolean, false),
       ("[item<wrapped> // uint]", array.clone(), true),
-      ("[item<wrapped> // bool]", array, false),
+      ("[item<wrapped> // bool]", array.clone(), false),
+      (
+        "[? [item<wrapped>], any, uint]",
+        Value::Array(vec![array, Value::Bool(false)]),
+        true,
+      ),
+      ("[? [item<wrapped>], any]", nested, false),
     ] {
       let schema = format!("root = {root}\nitem<T> = ~T\nwrapped = #6.100(uint)");
       let cddl = crate::cddl_from_str(&schema, true).unwrap();

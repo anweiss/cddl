@@ -80,6 +80,52 @@ fn map_inequality_inverts_the_complete_controller_match() {
 }
 
 #[test]
+fn cbor_map_inequality_matches_individual_keys_and_claims_their_values() {
+  use ciborium::value::Value;
+
+  let key = |n: i32| Value::Map(vec![(Value::Text("a".into()), Value::Integer(n.into()))]);
+  let text = |s: &str| Value::Text(s.into());
+  for (members, entries, valid) in [
+    (
+      "({ a: int } .ne { a: 1 }) => tstr",
+      vec![(key(2), text("ok"))],
+      true,
+    ),
+    (
+      "({ a: int } .ne { a: 1 }) => tstr",
+      vec![(key(1), text("excluded"))],
+      false,
+    ),
+    (
+      "({ a: int } .ne { a: 1 }) => tstr",
+      vec![(key(2), Value::Bool(false))],
+      false,
+    ),
+    (
+      "({ a: int } .ne { a: 1 }) => tstr, { a: 1 } => bool",
+      vec![(key(1), Value::Bool(true)), (key(2), text("ok"))],
+      true,
+    ),
+    (
+      "+ ({ a: int } .ne { a: 1 }) => tstr",
+      vec![(key(2), text("second")), (key(3), text("third"))],
+      true,
+    ),
+  ] {
+    let schema = format!("r = {{ {members} }}");
+    let mut bytes = Vec::new();
+    ciborium::into_writer(&Value::Map(entries), &mut bytes).unwrap();
+    let result = cddl::validate_cbor_from_slice(
+      &schema,
+      &bytes,
+      #[cfg(feature = "additional-controls")]
+      None,
+    );
+    assert_eq!(result.is_ok(), valid, "{schema}: {result:?}");
+  }
+}
+
+#[test]
 fn map_inequality_requires_a_complete_controller_search() {
   let rules = "box<T> = [~T]\nm<T> = m<[T]> / [T]";
   let schema = format!("r = {{ items: any }} .ne {{ items: box<m<int>> }}\n{rules}");
