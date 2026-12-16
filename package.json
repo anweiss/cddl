@@ -5,7 +5,7 @@
     "node": ">=24 <25"
   },
   "scripts": {
-    "lint": "eslint . --max-warnings 0 && .venv/bin/ruff check scripts",
+    "lint": "npm --prefix scripts/eslint run lint && .venv/bin/ruff check scripts",
     "format": "prettier --write . && .venv/bin/ruff format scripts",
     "format:check": "prettier --check . && .venv/bin/ruff format --check scripts",
     "typecheck": "tsc --noEmit -p cddl-lsp/client && tsc --noEmit -p cddl-lsp/server && tsc -p cddl-lsp/server/tsconfig.tests.json && tsc -p www/tsconfig.json && tsc -p tsconfig.tools.json",
@@ -34,22 +34,14 @@
     "hooks:install": "node scripts/install-hooks.mjs"
   },
   "devDependencies": {
-    "@eslint/js": "10.0.1",
     "@playwright/test": "1.65.2",
     "@types/node": "26.6.11",
-    "@typescript-eslint/eslint-plugin": "8.75.0",
-    "@typescript-eslint/parser": "8.75.0",
     "@vitest/coverage-v8": "5.1.2",
-    "eslint": "10.16.0",
-    "globals": "17.15.0",
     "jscpd": "5.4.3",
     "jsdom": "31.0.1",
     "knip": "6.53.0",
     "prettier": "3.10.2",
-    "typescript": "6.0.3",
+    "typescript": "7.0.2",
     "vitest": "5.1.2"
-  },
-  "overrides": {
-    "minimatch": "11.0.11"
   }
 }

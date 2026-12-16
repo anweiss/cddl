@@ -3,8 +3,12 @@
   "ignoreBinaries": ["wasm-pack"],
   "workspaces": {
     ".": {
-      "entry": ["scripts/*.mjs", "e2e/**/*.ts"],
+      "entry": ["eslint.config.mjs", "scripts/*.mjs", "e2e/**/*.ts"],
       "project": ["scripts/**/*.mjs", "*.config.{mjs,mts}", "e2e/**/*.ts"]
+    },
+    "scripts/eslint": {
+      "entry": ["config.mjs"],
+      "project": ["*.mjs"]
     },
     "cddl-lsp": {
       "entry": ["test-first-rule.js", "shared.webpack.config.js"],

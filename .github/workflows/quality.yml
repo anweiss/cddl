@@ -27,6 +27,7 @@ jobs:
           cache: npm
           cache-dependency-path: |
             package-lock.json
+            scripts/eslint/package-lock.json
             www/package-lock.json
             cddl-lsp/package-lock.json
             cddl-lsp/client/package-lock.json
@@ -44,6 +45,7 @@ jobs:
       - name: Install locked quality dependencies
         run: |
           npm ci
+          npm --prefix scripts/eslint ci
           npm --prefix www ci
           npm --prefix cddl-lsp ci
           npm --prefix cddl-lsp/client ci

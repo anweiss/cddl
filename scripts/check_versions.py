@@ -8,10 +8,11 @@ import tomllib
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[1]
+ESLINT_MANIFEST = "scripts/eslint/package.json"
 
 
 def typescript_eslint_errors():
-    eslint = json.loads((ROOT / "package.json").read_text())["devDependencies"]
+    eslint = json.loads((ROOT / ESLINT_MANIFEST).read_text())["devDependencies"]
     plugin = eslint["@typescript-eslint/eslint-plugin"]
     parser = eslint["@typescript-eslint/parser"]
     if plugin != parser:
@@ -21,7 +22,7 @@ def typescript_eslint_errors():
 
 def main():
     paths = subprocess.check_output(["git", "ls-files", "-z"], cwd=ROOT).decode().split("\0")
-    paths = sorted(set(paths + ["package.json"]))
+    paths = sorted(set(paths + ["package.json", ESLINT_MANIFEST]))
     requirements = {}
     errors = []
     packages = {}
@@ -38,6 +39,9 @@ def main():
             for section in ("dependencies", "devDependencies"):
                 for name, version in data.get(section, {}).items():
                     if version.startswith(("file:", "workspace:")):
+                        continue
+                    if path == ESLINT_MANIFEST and name == "typescript":
+                        # This parser dependency follows ESLint's peer range, not the compiler.
                         continue
                     requirements.setdefault(("npm", name), []).append(
                         (path, re.sub(r"^[~^=]", "", version))

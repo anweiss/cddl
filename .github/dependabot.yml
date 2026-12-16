@@ -30,14 +30,24 @@ updates:
           - 'typescript'
           - 'webpack'
           - 'webpack-cli'
-      typescript-eslint:
-        patterns:
-          - '@typescript-eslint/eslint-plugin'
-          - '@typescript-eslint/parser'
       vitest:
         patterns:
           - 'vitest'
           - '@vitest/*'
+  - package-ecosystem: 'npm'
+    directory: '/scripts/eslint'
+    schedule:
+      interval: 'weekly'
+    cooldown:
+      default-days: 7
+    ignore:
+      - dependency-name: 'typescript'
+        versions: ['>=6.1.0']
+    groups:
+      typescript-eslint:
+        patterns:
+          - '@typescript-eslint/eslint-plugin'
+          - '@typescript-eslint/parser'
   - package-ecosystem: 'pip'
     directory: '/'
     schedule:

@@ -5,7 +5,7 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import test from 'node:test';
 
-const rootRequire = createRequire(new URL('../package.json', import.meta.url));
+const eslintRequire = createRequire(new URL('./eslint/package.json', import.meta.url));
 const extensionRequire = createRequire(new URL('../cddl-lsp/package.json', import.meta.url));
 const clientRequire = createRequire(new URL('../cddl-lsp/client/package.json', import.meta.url));
 
@@ -63,9 +63,9 @@ test('language client validates and matches globs with minimatch 11', async () =
 
 test('overridden consumers retain their minimatch matching APIs', () => {
   for (const [require, name] of [
-    [rootRequire, 'eslint'],
-    [rootRequire, '@eslint/config-array'],
-    [rootRequire, '@typescript-eslint/typescript-estree'],
+    [eslintRequire, 'eslint'],
+    [eslintRequire, '@eslint/config-array'],
+    [eslintRequire, '@typescript-eslint/typescript-estree'],
     [extensionRequire, '@vscode/vsce'],
     [clientRequire, 'mocha'],
     [clientRequire, 'vscode-languageclient'],
@@ -81,7 +81,7 @@ test('overridden consumers retain their minimatch matching APIs', () => {
 });
 
 test('ESLint still discovers files and parses TypeScript with the override', async () => {
-  const { ESLint } = rootRequire('eslint');
+  const { ESLint } = eslintRequire('eslint');
   const eslint = new ESLint();
   const results = await eslint.lintText('const value: number = 1;\nvoid value;\n', {
     filePath: 'cddl-lsp/client/src/synthetic.ts',
