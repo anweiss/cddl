@@ -42,10 +42,8 @@ jobs:
           npm run webpack
 
       - name: Run tests
-        uses: GabrielBB/xvfb-action@v1.7
-        with:
-          working-directory: ./cddl-lsp
-          run: npm test
+        working-directory: ./cddl-lsp
+        run: xvfb-run -a npm test
 
       - name: Package and publish extension
         working-directory: ./cddl-lsp
