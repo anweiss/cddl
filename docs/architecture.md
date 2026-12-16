@@ -126,8 +126,8 @@ entries before cloning their replacements.
 Alternate-only groups obtain their generic parameters from the available
 definitions. An unkeyed map unwrap contributes its group's entries to the
 enclosing map; that map accounts for both ordinary and unwrapped members.
-An outer control on a map operand (as opposed to a control on a member
-inside the map) cannot currently be projected onto an unwrapped group.
+An outer control on a container operand (as opposed to a control on a member
+inside it) cannot currently be projected onto an unwrapped group or type.
 If no other arm matches, validation reports that incomplete search; it
 does not treat the unsupported control as evidence for `.ne`.
 Same-value generic unwraps use guarded instantiation and preserve

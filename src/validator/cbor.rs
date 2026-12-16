@@ -323,6 +323,7 @@ pub struct CBORValidator<'a> {
   // Incomplete speculative matches do not matter once coverage is proven.
   map_pair_limits: HashMap<usize, &'static str>,
   omitted_map_limit: Option<&'static str>,
+  complete_map_choices: bool,
   map_unwrap_choices: Option<Arc<Mutex<MapUnwrapChoices>>>,
   map_unwrap_budget: Arc<MapUnwrapBudget<'a>>,
   // Direct non-repeating claims used by physical-pair allocation. Each claim
@@ -496,6 +497,7 @@ impl<'a> CBORValidator<'a> {
       claimed_map_entries: Vec::new(),
       map_pair_limits: HashMap::new(),
       omitted_map_limit: None,
+      complete_map_choices: false,
       map_unwrap_choices: None,
       map_unwrap_budget: Arc::default(),
       single_entry_claims: Vec::new(),
@@ -526,6 +528,7 @@ impl<'a> CBORValidator<'a> {
       claimed_map_entries: Vec::new(),
       map_pair_limits: HashMap::new(),
       omitted_map_limit: None,
+      complete_map_choices: false,
       map_unwrap_choices: None,
       map_unwrap_budget: Arc::default(),
       single_entry_claims: Vec::new(),
@@ -556,6 +559,7 @@ impl<'a> CBORValidator<'a> {
       claimed_map_entries: Vec::new(),
       map_pair_limits: HashMap::new(),
       omitted_map_limit: None,
+      complete_map_choices: false,
       map_unwrap_choices: None,
       map_unwrap_budget: Arc::default(),
       single_entry_claims: Vec::new(),
@@ -586,6 +590,7 @@ impl<'a> CBORValidator<'a> {
       claimed_map_entries: Vec::new(),
       map_pair_limits: HashMap::new(),
       omitted_map_limit: None,
+      complete_map_choices: false,
       map_unwrap_choices: None,
       map_unwrap_budget: Arc::default(),
       single_entry_claims: Vec::new(),
@@ -1043,6 +1048,7 @@ impl<'a> CBORValidator<'a> {
     candidate.errors.clear();
     candidate.state.ctrl = Some(ControlOperator::EQ);
     candidate.state.is_ctrl_map_equality = false;
+    candidate.complete_map_choices = true;
     candidate.numeric_context.enter_negative(&self.state);
     candidate.visit_type2(controller)?;
     if candidate.errors.is_empty() {
@@ -1954,6 +1960,7 @@ impl<'a> CBORValidator<'a> {
     #[cfg(not(feature = "additional-controls"))]
     let mut cv = CBORValidator::new(self.state.cddl, cbor);
     cv.map_unwrap_budget = Arc::clone(&self.map_unwrap_budget);
+    cv.complete_map_choices = self.complete_map_choices;
     cv
   }
 
@@ -2633,7 +2640,9 @@ impl<'a> CBORValidator<'a> {
     }
     if let GroupEntry::TypeGroupname { ge, .. } = entry {
       if matches!(self.cbor, Value::Map(_)) {
-        if let Some((min, max)) = repeated_named_unwrap_bounds(&self.state, entry) {
+        if let Some((min, max)) = repeated_named_unwrap_bounds(&self.state, entry)
+          .or_else(|| self.optional_named_map_group_bounds(ge))
+        {
           let mut once = ge.clone();
           once.occur = None;
           return self.visit_map_group_with_occurrence(min, max, |validator| {
@@ -2665,6 +2674,19 @@ impl<'a> CBORValidator<'a> {
       return Ok(());
     }
     walk_group_entry(self, entry)
+  }
+
+  fn optional_named_map_group_bounds(
+    &self,
+    entry: &TypeGroupnameEntry<'a>,
+  ) -> Option<(usize, Option<usize>)> {
+    let bounds = occurrence_bounds(Some(entry.occur.as_ref()?.occur));
+    (bounds.0 == 0
+      && matches!(
+        rule_from_ident(self.state.cddl, &entry.name),
+        Some(Rule::Group { .. })
+      ))
+    .then_some(bounds)
   }
 
   // Helper function to resolve a Type2 bound to a usize value
@@ -3178,7 +3200,7 @@ impl<'a> CBORValidator<'a> {
     let mut choice_errors = Vec::new();
     let retry_uncovered = map_keys.is_some()
       && group.group_choices.len() > 1
-      && MapUnwrapReachability::in_choices(&self.state, &group.group_choices);
+      && self.replays_map_choices(&group.group_choices);
 
     for group_choice in group.group_choices.iter() {
       let mut candidate = checkpoint.clone();
@@ -3205,6 +3227,10 @@ impl<'a> CBORValidator<'a> {
     Ok(())
   }
 
+  fn replays_map_choices(&self, choices: &[GroupChoice<'a>]) -> bool {
+    self.complete_map_choices || MapUnwrapReachability::in_choices(&self.state, choices)
+  }
+
   fn visit_map_choice<T: std::fmt::Debug + 'static>(
     &mut self,
     choice: &GroupChoice<'a>,
@@ -3214,7 +3240,7 @@ impl<'a> CBORValidator<'a> {
   where
     cbor::Error<T>: From<cbor::Error<std::io::Error>>,
   {
-    if !MapUnwrapReachability::in_choices(&self.state, std::slice::from_ref(choice)) {
+    if !self.replays_map_choices(std::slice::from_ref(choice)) {
       let previous = self.map_unwrap_choices.take();
       let result = self.visit_group_choice(choice);
       self.map_unwrap_choices = previous;
@@ -3231,8 +3257,8 @@ impl<'a> CBORValidator<'a> {
       unwrap_diagnostics: MapUnwrapDiagnostics::for_map(keys.len()),
       ..MapUnwrapChoices::default()
     }));
-    // Keep retrying unwrap arms until the entire enclosing group, including
-    // its siblings and map coverage, agrees on the pair assignments.
+    // Replay the entire group: a local arm may match but leave siblings
+    // unsatisfied or map entries uncovered.
     let mut failures = Vec::new();
     let mut seen = HashSet::new();
     let mut parent_visible = false;

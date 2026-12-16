@@ -751,7 +751,7 @@ fn map_unwrap_limit_reason(reason: &str) -> Option<&'static str> {
     "map unwrap generic alias depth limit exceeded",
     "map unwrap alias expansion limit exceeded",
     "map unwrap generic substitution limit exceeded",
-    "cannot unwrap a map arm with an outer control operator",
+    "cannot unwrap an operand with an outer control operator",
   ]
   .iter()
   .copied()
@@ -1226,13 +1226,16 @@ impl<'a> MapUnwrap<'a> {
         continue;
       };
       if choice.operator.is_some() {
-        if mode == MapUnwrapMode::Map
-          && matches!(
-            choice.type2,
-            Type2::Map { .. } | Type2::Typename { .. } | Type2::ParenthesizedType { .. }
-          )
-        {
-          expansion.limited = Some("cannot unwrap a map arm with an outer control operator");
+        if matches!(
+          choice.type2,
+          Type2::Map { .. }
+            | Type2::Array { .. }
+            | Type2::TaggedData { .. }
+            | Type2::Typename { .. }
+            | Type2::Unwrap { .. }
+            | Type2::ParenthesizedType { .. }
+        ) {
+          expansion.limited = Some("cannot unwrap an operand with an outer control operator");
         }
         continue;
       }

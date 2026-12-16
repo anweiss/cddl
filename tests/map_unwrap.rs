@@ -90,6 +90,19 @@ fn map_inequality_inverts_the_complete_controller_match() {
 }
 
 #[test]
+fn negated_map_choices_require_complete_coverage() {
+  for controller in [
+    "{ a: int // a: int, b: 2 }",
+    "{ (a: int // a: int, b: 2) }",
+    "{ g }\ng = (a: int // a: int, b: 2)",
+  ] {
+    let schema = format!("r = {{ a: int, b: int }} .ne {controller}");
+    check(&schema, r#"{"a":1,"b":2}"#, false);
+    check(&schema, r#"{"a":1,"b":3}"#, true);
+  }
+}
+
+#[test]
 fn map_group_tries_unwrap_after_an_uncovered_non_unwrap_arm() {
   let schema = "r = { a: int // ~members }\nmembers = { a: int, b: bool }";
   check(schema, r#"{"a":1}"#, true);
@@ -240,6 +253,34 @@ fn cbor_map_control_keys_respect_inherited_repetition_bounds() {
 }
 
 #[test]
+fn optional_named_cbor_groups_require_all_members_when_present() {
+  use ciborium::value::Value;
+
+  let schema = "r = { ? g }\ng = (({ x: int } .eq { x: 1 }) ^ => tstr, flag: bool)";
+  let flag = (Value::Text("flag".into()), Value::Bool(true));
+  let record = (
+    Value::Map(vec![(Value::Text("x".into()), Value::Integer(1.into()))]),
+    Value::Text("value".into()),
+  );
+  for (pairs, expected) in [
+    (vec![], true),
+    (vec![flag.clone()], false),
+    (vec![record.clone()], false),
+    (vec![flag, record], true),
+  ] {
+    let mut bytes = Vec::new();
+    ciborium::into_writer(&Value::Map(pairs), &mut bytes).unwrap();
+    let result = cddl::validate_cbor_from_slice(
+      schema,
+      &bytes,
+      #[cfg(feature = "additional-controls")]
+      None,
+    );
+    assert_eq!(result.is_ok(), expected, "{result:?}");
+  }
+}
+
+#[test]
 fn map_inequality_cannot_invert_recursive_nonmembership() {
   for schema in ["root = a\na = {} .ne a", "root = a\na = {} .ne b\nb = a"] {
     check_limit(
@@ -255,15 +296,36 @@ fn unresolved_controlled_map_unwrap_is_not_a_negative_match() {
   check_limit(
     "root = a\na = {} .ne { ~a }",
     "{}",
-    "cannot unwrap a map arm with an outer control operator",
+    "cannot unwrap an operand with an outer control operator",
   );
   let schema = "r = { ~m, b: int }\nm = ({ a: int } .eq { a: 1 }) / { c: int }";
   check(schema, r#"{"c":1,"b":2}"#, true);
   check_limit(
     schema,
     r#"{"a":1,"b":2}"#,
-    "cannot unwrap a map arm with an outer control operator",
+    "cannot unwrap an operand with an outer control operator",
   );
+}
+
+#[test]
+fn controlled_container_unwraps_are_inconclusive_in_all_positions() {
+  for (schema, data) in [
+    (
+      "r = { a: int } .ne box<m>\nbox<T> = ~T\nm = { a: int } .eq { a: 1 }",
+      r#"{"a":1}"#,
+    ),
+    (
+      "r = [* int] .ne box<m>\nbox<T> = [~T]\nm = [int] .eq [1]",
+      "[1]",
+    ),
+    ("r = { ~m }\nm = [a: int] .eq [a: 1]", r#"{"a":1}"#),
+  ] {
+    check_limit(
+      schema,
+      data,
+      "cannot unwrap an operand with an outer control operator",
+    );
+  }
 }
 
 #[test]
