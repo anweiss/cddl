@@ -1,4 +1,5 @@
 on:
+  workflow_dispatch:
   push:
     branches: [main]
     paths:
@@ -7,6 +8,7 @@ on:
       - 'Dockerfile'
       - '.dockerignore'
       - 'Cargo.toml'
+      - 'Cargo.lock'
       - 'src/**'
       - 'tests/**'
       - 'cddl-codegen-rust/**'

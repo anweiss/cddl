@@ -30,6 +30,10 @@ updates:
           - 'typescript'
           - 'webpack'
           - 'webpack-cli'
+      typescript-eslint:
+        patterns:
+          - '@typescript-eslint/eslint-plugin'
+          - '@typescript-eslint/parser'
       vitest:
         patterns:
           - 'vitest'
@@ -44,3 +48,5 @@ updates:
     directory: '/'
     schedule:
       interval: 'weekly'
+    ignore:
+      - dependency-name: 'github/gh-aw-actions/setup'

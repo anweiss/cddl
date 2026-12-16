@@ -10,6 +10,15 @@ from pathlib import Path
 ROOT = Path(__file__).resolve().parents[1]
 
 
+def typescript_eslint_errors():
+    eslint = json.loads((ROOT / "package.json").read_text())["devDependencies"]
+    plugin = eslint["@typescript-eslint/eslint-plugin"]
+    parser = eslint["@typescript-eslint/parser"]
+    if plugin != parser:
+        return [f"TypeScript ESLint plugin and parser versions differ: {plugin} != {parser}"]
+    return []
+
+
 def main():
     paths = subprocess.check_output(["git", "ls-files", "-z"], cwd=ROOT).decode().split("\0")
     paths = sorted(set(paths + ["package.json"]))
@@ -54,6 +63,7 @@ def main():
                 f"{ecosystem} {name}: "
                 + ", ".join(f"{path}={version}" for path, version in declarations)
             )
+    errors.extend(typescript_eslint_errors())
     root = tomllib.loads((ROOT / "Cargo.toml").read_text())["package"]["version"]
     web = json.loads((ROOT / "www/package.json").read_text())["version"]
     if root != web:
