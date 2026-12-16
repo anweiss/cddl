@@ -16,6 +16,7 @@
   "mounts": [
     "source=cddl-${devcontainerId}-venv,target=/workspaces/cddl/.venv,type=volume",
     "source=cddl-${devcontainerId}-node,target=/workspaces/cddl/node_modules,type=volume",
+    "source=cddl-${devcontainerId}-eslint-node,target=/workspaces/cddl/scripts/eslint/node_modules,type=volume",
     "source=cddl-${devcontainerId}-web-node,target=/workspaces/cddl/www/node_modules,type=volume",
     "source=cddl-${devcontainerId}-lsp-node,target=/workspaces/cddl/cddl-lsp/node_modules,type=volume",
     "source=cddl-${devcontainerId}-client-node,target=/workspaces/cddl/cddl-lsp/client/node_modules,type=volume",
@@ -23,6 +24,6 @@
     "source=cddl-${devcontainerId}-target,target=/workspaces/cddl/target,type=volume",
     "source=cddl-${devcontainerId}-consumer-target,target=/workspaces/cddl/cddl-derive/tests/consumer/target,type=volume"
   ],
-  "postCreateCommand": "sudo chown -R vscode:vscode .venv node_modules www/node_modules cddl-lsp/node_modules cddl-lsp/client/node_modules cddl-lsp/server/node_modules target cddl-derive/tests/consumer/target && npm run setup",
+  "postCreateCommand": "sudo chown -R vscode:vscode .venv node_modules scripts/eslint/node_modules www/node_modules cddl-lsp/node_modules cddl-lsp/client/node_modules cddl-lsp/server/node_modules target cddl-derive/tests/consumer/target && npm run setup",
   "remoteUser": "vscode"
 }

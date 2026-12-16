@@ -1,6 +1,6 @@
 {
   "name": "cddl",
-  "version": "0.10.7",
+  "version": "0.11.0",
   "description": "Parser for the Concise data definition language (CDDL)",
   "main": "index.js",
   "scripts": {
@@ -35,7 +35,7 @@
     "monaco-editor": "^0.58.0",
     "style-loader": "^4.0.0",
     "webpack": "^5.113.0",
-    "webpack-cli": "^7.3.2"
+    "webpack-cli": "^7.3.3"
   },
   "overrides": {
     "serialize-javascript": "^7.0.5",

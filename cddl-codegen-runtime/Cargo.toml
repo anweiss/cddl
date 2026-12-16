@@ -1,0 +1,11 @@
+[package]
+name = "cddl-codegen-runtime"
+description = "Shared Serde runtime for Rust types generated from CDDL definitions"
+repository = "https://github.com/anweiss/cddl"
+license = "MIT"
+version = "0.1.0"
+edition = "2021"
+rust-version = "1.88.0"
+
+[dependencies]
+serde = "1.0.229"

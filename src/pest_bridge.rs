@@ -35,15 +35,18 @@
 use crate::{
   ast,
   error::ErrorMsg,
-  lexer::Position,
   parser::Error,
   pest_parser::{CddlParser, Rule},
   token::{lookup_control_from_str, ControlOperator, SocketPlug, TagConstraint, Value},
 };
 
+#[cfg(any(feature = "ast-span", feature = "std"))]
+use crate::lexer::Position;
+#[cfg(any(feature = "ast-span", feature = "std"))]
+use pest::Span as PestSpan;
 use pest::{
   iterators::{Pair, Pairs},
-  Parser as PestParser, Span as PestSpan,
+  Parser as PestParser,
 };
 
 #[cfg(not(feature = "std"))]
@@ -232,6 +235,7 @@ pub fn convert_pest_error(error: pest::error::Error<Rule>, input: &str) -> Error
 /// its span.  Otherwise scan backwards to the preceding token and return
 /// that span instead.  This ensures the error marker covers something the
 /// user can actually see.
+#[cfg(feature = "ast-span")]
 fn compute_error_range(index: usize, input: &str) -> (usize, usize) {
   let bytes = input.as_bytes();
 
@@ -268,6 +272,7 @@ fn compute_error_range(index: usize, input: &str) -> (usize, usize) {
 
 /// Scan forward from `start` to find the end of a token (identifier, number,
 /// operator, etc.).
+#[cfg(feature = "ast-span")]
 fn scan_token_end(bytes: &[u8], start: usize) -> usize {
   let mut pos = start;
   if pos >= bytes.len() {
@@ -298,6 +303,7 @@ fn scan_token_end(bytes: &[u8], start: usize) -> usize {
 }
 
 /// Scan backwards from `pos` to find the start of the token containing `pos`.
+#[cfg(feature = "ast-span")]
 fn scan_token_start(bytes: &[u8], pos: usize) -> usize {
   let ch = bytes[pos];
   if ch.is_ascii_alphanumeric()
@@ -503,6 +509,7 @@ fn pest_span_to_ast_span(span: &PestSpan, input: &str) -> ast::Span {
 }
 
 /// Convert Pest span to position
+#[cfg(any(feature = "ast-span", feature = "std"))]
 fn pest_span_to_position(span: &PestSpan, input: &str) -> Position {
   let start = span.start();
   let end = span.end();
@@ -544,6 +551,7 @@ fn position_from_ast_span(span: ast::Span, input: &str) -> Position {
 }
 
 /// Standard prelude names from RFC 8610 §D
+#[cfg(feature = "std")]
 const STANDARD_PRELUDE: &[&str] = &[
   "any",
   "uint",
@@ -815,7 +823,7 @@ fn find_first_undefined_reference(
 
 /// A collected parser error with position and message, used for partial
 /// compilation results.
-#[cfg(target_arch = "wasm32")]
+#[cfg(all(target_arch = "wasm32", feature = "std"))]
 #[derive(serde::Serialize, Clone, Debug)]
 pub struct CollectedError {
   /// Error position in the source
@@ -835,7 +843,7 @@ pub struct CollectedError {
 ///      the source into individual top-level rule blocks.  Each block is parsed
 ///      independently so that errors beyond the first failure are surfaced.
 ///   3. All errors are deduplicated, and sorted by position.
-#[cfg(target_arch = "wasm32")]
+#[cfg(all(target_arch = "wasm32", feature = "std"))]
 pub fn validate_cddl(input: &str, check_refs: bool) -> Vec<CollectedError> {
   // 1. Full-document parse
   match CddlParser::parse(Rule::cddl, input) {
@@ -914,7 +922,7 @@ pub fn validate_cddl(input: &str, check_refs: bool) -> Vec<CollectedError> {
 }
 
 /// A block of source text corresponding to a single top-level rule.
-#[cfg(target_arch = "wasm32")]
+#[cfg(all(target_arch = "wasm32", feature = "std"))]
 struct RuleBlock {
   text: String,
   /// 1-based line number of the first line of this block in the original source
@@ -928,7 +936,7 @@ struct RuleBlock {
 /// A block starts at a line whose non-comment content matches the beginning of
 /// a rule definition (`identifier` followed by `=`, `/=` or `//=`).  Everything
 /// up to the next such line belongs to the current block.
-#[cfg(target_arch = "wasm32")]
+#[cfg(all(target_arch = "wasm32", feature = "std"))]
 fn is_rule_start(line: &str) -> bool {
   let mut chars = line.trim_start().chars().peekable();
   if !consume_rule_identifier(&mut chars) {
@@ -943,7 +951,7 @@ fn is_rule_start(line: &str) -> bool {
     || (chars.peek() == Some(&'/') && consume_rule_extension_operator(&mut chars))
 }
 
-#[cfg(target_arch = "wasm32")]
+#[cfg(all(target_arch = "wasm32", feature = "std"))]
 fn consume_rule_identifier(chars: &mut core::iter::Peekable<core::str::Chars<'_>>) -> bool {
   match chars.peek() {
     Some(&c) if c.is_ascii_alphabetic() || c == '_' || c == '$' || c == '@' => {
@@ -961,14 +969,14 @@ fn consume_rule_identifier(chars: &mut core::iter::Peekable<core::str::Chars<'_>
   true
 }
 
-#[cfg(target_arch = "wasm32")]
+#[cfg(all(target_arch = "wasm32", feature = "std"))]
 fn skip_rule_whitespace(chars: &mut core::iter::Peekable<core::str::Chars<'_>>) {
   while matches!(chars.peek(), Some(' ' | '\t')) {
     chars.next();
   }
 }
 
-#[cfg(target_arch = "wasm32")]
+#[cfg(all(target_arch = "wasm32", feature = "std"))]
 fn consume_rule_generic_params(chars: &mut core::iter::Peekable<core::str::Chars<'_>>) {
   let mut depth = 0i32;
   for c in chars.by_ref() {
@@ -985,7 +993,7 @@ fn consume_rule_generic_params(chars: &mut core::iter::Peekable<core::str::Chars
   }
 }
 
-#[cfg(target_arch = "wasm32")]
+#[cfg(all(target_arch = "wasm32", feature = "std"))]
 fn consume_rule_extension_operator(chars: &mut core::iter::Peekable<core::str::Chars<'_>>) -> bool {
   chars.next();
   match chars.peek() {
@@ -998,7 +1006,7 @@ fn consume_rule_extension_operator(chars: &mut core::iter::Peekable<core::str::C
   }
 }
 
-#[cfg(target_arch = "wasm32")]
+#[cfg(all(target_arch = "wasm32", feature = "std"))]
 fn split_rule_blocks(input: &str) -> Vec<RuleBlock> {
   let mut blocks: Vec<RuleBlock> = Vec::new();
   let mut current_lines: Vec<&str> = Vec::new();
@@ -1046,7 +1054,7 @@ fn split_rule_blocks(input: &str) -> Vec<RuleBlock> {
 }
 
 /// Push an error into the collection, deduplicating by (line, column, short message).
-#[cfg(target_arch = "wasm32")]
+#[cfg(all(target_arch = "wasm32", feature = "std"))]
 fn push_error(
   error: &Error,
   errors: &mut Vec<CollectedError>,
@@ -1088,7 +1096,7 @@ fn push_error(
 
 /// Push an error from a partial-compilation block, adjusting positions to be
 /// relative to the original full document.
-#[cfg(target_arch = "wasm32")]
+#[cfg(all(target_arch = "wasm32", feature = "std"))]
 fn push_error_with_offset(
   error: &Error,
   block: &RuleBlock,
@@ -1134,7 +1142,7 @@ fn push_error_with_offset(
 /// typenames/groupnames in type expressions and group entries.  Any reference
 /// that is neither a defined rule, a standard prelude name, nor a generic
 /// parameter is reported as a warning.
-#[cfg(target_arch = "wasm32")]
+#[cfg(all(target_arch = "wasm32", feature = "std"))]
 fn check_undefined_references(pairs: Pairs<'_, Rule>, input: &str) -> Vec<CollectedError> {
   use std::collections::{HashMap, HashSet};
 
@@ -1323,7 +1331,7 @@ fn check_undefined_references(pairs: Pairs<'_, Rule>, input: &str) -> Vec<Collec
 }
 
 /// Compute a Position (line, column) from a byte offset in the source.
-#[cfg(target_arch = "wasm32")]
+#[cfg(all(target_arch = "wasm32", feature = "std"))]
 fn position_from_span(byte_offset: usize, input: &str) -> Position {
   let mut line = 1usize;
   let mut col = 1usize;
@@ -4740,7 +4748,7 @@ mod wasm_compat_tests {
     }
   }
 
-  #[cfg(target_arch = "wasm32")]
+  #[cfg(all(target_arch = "wasm32", feature = "std"))]
   #[test]
   fn test_wasm_error_serialization() {
     use serde::Serialize;

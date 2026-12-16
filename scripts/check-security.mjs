@@ -3,7 +3,14 @@ import { mkdirSync, writeFileSync } from 'node:fs';
 
 mkdirSync('reports/security', { recursive: true });
 let failed = false;
-for (const directory of ['.', 'www', 'cddl-lsp', 'cddl-lsp/client', 'cddl-lsp/server']) {
+for (const directory of [
+  '.',
+  'scripts/eslint',
+  'www',
+  'cddl-lsp',
+  'cddl-lsp/client',
+  'cddl-lsp/server',
+]) {
   const result = spawnSync('npm', ['--prefix', directory, 'audit', '--json'], {
     encoding: 'utf8',
     shell: process.platform === 'win32',

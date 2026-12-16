@@ -218,7 +218,7 @@ jobs:
       - name: Publish workspace crates
         run: |
           # Publish in dependency order, including on retries after a partial release.
-          for MANIFEST in Cargo.toml cddl-codegen-rust/Cargo.toml cddl-derive/Cargo.toml; do
+          for MANIFEST in Cargo.toml cddl-codegen-runtime/Cargo.toml cddl-codegen-rust/Cargo.toml cddl-derive/Cargo.toml; do
             PACKAGE=$(grep -m 1 '^name' "$MANIFEST" | sed 's/.*"\(.*\)".*/\1/')
             VERSION=$(grep -m 1 '^version' "$MANIFEST" | sed 's/.*"\(.*\)".*/\1/')
             STATUS=$(curl --silent --show-error --location --output /dev/null --write-out '%{http_code}' \

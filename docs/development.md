@@ -62,7 +62,11 @@ MSRV checks and the downstream consumer test. Do not use `npm audit fix
 Dependabot's seven-day cooldown applies to ordinary updates, not urgent
 security updates.
 
-The root, extension and client npm projects pin patched minimatch releases;
+Type checking and extension builds use TypeScript 7. ESLint's TypeScript
+parser still requires TypeScript below 6.1, so `scripts/eslint/` installs and
+audits its own compiler dependency independently.
+
+The ESLint, extension and client npm projects pin patched minimatch releases;
 the extension and client also constrain glob. Run `npm run test:dependencies`
 after changing these overrides. It exercises the matching and discovery APIs
 the affected tools use.

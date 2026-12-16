@@ -1,0 +1,18 @@
+{
+  "name": "cddl-eslint-toolchain",
+  "private": true,
+  "scripts": {
+    "lint": "cd ../.. && eslint . --max-warnings 0"
+  },
+  "devDependencies": {
+    "@eslint/js": "10.0.1",
+    "@typescript-eslint/eslint-plugin": "8.75.0",
+    "@typescript-eslint/parser": "8.75.0",
+    "eslint": "10.16.0",
+    "globals": "17.15.0",
+    "typescript": "6.0.3"
+  },
+  "overrides": {
+    "minimatch": "11.0.11"
+  }
+}
