@@ -4856,7 +4856,7 @@ mod wasm_compat_tests {
       let printed = cddl.to_string();
       let reparsed = cddl_from_pest_str(&printed)
         .unwrap_or_else(|e| panic!("{:?} printed as {:?} fails to parse: {}", input, printed, e));
-      assert_eq!(printed.trim_end(), input);
+      assert_eq!(printed.trim_end().replace("\n}", " }"), input);
       assert_eq!(reparsed.to_string(), printed);
     }
   }

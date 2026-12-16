@@ -12,6 +12,31 @@ fn limited_validator<'a>(cddl: &'a CDDL<'a>, json: Value, limit: usize) -> JSONV
 
 #[cfg_attr(target_arch = "wasm32", wasm_bindgen_test::wasm_bindgen_test)]
 #[cfg_attr(not(target_arch = "wasm32"), test)]
+fn value_unwrap_budget_does_not_skip_a_later_choice() {
+  for fallback in ["", " / bool"] {
+    let schema = format!("root = item<wrapped>{fallback}\nitem<T> = ~T\nwrapped = #6.100(uint)");
+    let cddl = cddl_from_pest_str(&schema).unwrap();
+    let Rule::Type { rule, .. } = &cddl.rules[0] else {
+      panic!("root type");
+    };
+    let mut validator = limited_validator(&cddl, Value::Bool(true), 0);
+    Arc::get_mut(&mut validator.map_replay_budget)
+      .unwrap()
+      .unwrap_work = MapUnwrapWork::new(0);
+    validator.visit_type(&rule.value).unwrap();
+    if fallback.is_empty() {
+      assert!(validator
+        .errors
+        .iter()
+        .any(|error| error.reason == "map unwrap work limit exceeded"));
+    } else {
+      assert!(validator.errors.is_empty());
+    }
+  }
+}
+
+#[cfg_attr(target_arch = "wasm32", wasm_bindgen_test::wasm_bindgen_test)]
+#[cfg_attr(not(target_arch = "wasm32"), test)]
 fn map_replay_identical_claims_share_probes_but_not_generic_bindings() {
   let cddl =
     cddl_from_pest_str("root = { tstr => uint } integer = uint text-value = tstr").unwrap();

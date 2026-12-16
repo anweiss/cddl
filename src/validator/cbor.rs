@@ -103,6 +103,11 @@ pub enum Error<T: std::fmt::Debug> {
     /// Diagnostics from attempted matches.
     errors: Vec<ValidationError>,
   },
+  /// Validation stopped before completion because active map rule calls were too deep.
+  RecursionLimit {
+    /// Maximum simultaneously active named-rule calls at one map location.
+    limit: usize,
+  },
 }
 
 impl<T: std::fmt::Debug> fmt::Display for Error<T> {
@@ -124,6 +129,10 @@ impl<T: std::fmt::Debug> fmt::Display for Error<T> {
       Error::UTF8Parsing(error) => write!(f, "error parsing utf8: {}", error),
       Error::Base16Decoding(error) => write!(f, "error decoding base16: {}", error),
       Error::Base64Decoding(error) => write!(f, "error decoding base64: {}", error),
+      Error::RecursionLimit { limit } => write!(
+        f,
+        "CBOR validation incomplete: map rule recursion exceeded its depth limit of {limit} active calls"
+      ),
     }
   }
 }
@@ -419,10 +428,9 @@ impl<'a> CBORValidator<'a> {
         .count()
         == MAX_ACTIVE_MAP_RULE_CALLS
     }) {
-      return Err(Error::from_validator(
-        self,
-        "map rule recursion limit exceeded".into(),
-      ));
+      return Err(Error::RecursionLimit {
+        limit: MAX_ACTIVE_MAP_RULE_CALLS,
+      });
     }
     self.state.visited_rules.insert(marker.clone());
     let result = visit(self);
@@ -972,11 +980,22 @@ impl<'a> CBORValidator<'a> {
 
   fn validate_map_inequality<T: std::fmt::Debug + 'static>(
     &mut self,
+    target: &Type2<'a>,
     controller: &Type2<'a>,
   ) -> visitor::Result<Error<T>>
   where
     cbor::Error<T>: From<cbor::Error<std::io::Error>>,
   {
+    let mut target_validator = self.clone();
+    target_validator.errors.clear();
+    target_validator.state.ctrl = None;
+    target_validator.state.is_ctrl_map_equality = false;
+    target_validator.visit_type2(target)?;
+    if !target_validator.errors.is_empty() {
+      self.errors.append(&mut target_validator.errors);
+      return Ok(());
+    }
+
     let mut candidate = self.clone();
     candidate.errors.clear();
     candidate.state.ctrl = Some(ControlOperator::EQ);
@@ -3553,9 +3572,7 @@ where
             }
           }
           Type2::Map { .. } => {
-            if let Value::Map(_) = &self.cbor {
-              return self.validate_map_inequality::<T>(controller);
-            }
+            return self.validate_map_inequality::<T>(target, controller);
           }
           _ => self.add_error(format!(
             "target for .ne operator must be a string, numerical, array or map data type, got {}",
@@ -4784,16 +4801,13 @@ where
         ..
       } => {
         if let Some(operand) = inline_unwrap_operand(ident, generic_args.as_ref()) {
-          let resolved = self
-            .map_unwrap_budget
-            .work
-            .resolve(
-              self.state.cddl,
-              ident,
-              std::slice::from_ref(operand),
-              MapUnwrapMode::Value,
-            )
-            .map_err(|reason| Error::from_validator(self, reason.into()))?;
+          let resolved = MapUnwrap::keep_limit(self.map_unwrap_budget.work.resolve(
+            self.state.cddl,
+            ident,
+            std::slice::from_ref(operand),
+            MapUnwrapMode::Value,
+          ))
+          .map_err(|reason| Error::from_validator(self, reason.into()))?;
           if let Some(value) = &resolved.value {
             let before = self.errors.len();
             self.visit_type(value)?;
@@ -6876,6 +6890,66 @@ mod tests {
   std::thread_local! {
     pub(super) static NUMERIC_TARGET_PROBE_MISSES: std::cell::Cell<usize> =
       const { std::cell::Cell::new(0) };
+  }
+
+  #[test]
+  fn map_rule_depth_exhaustion_is_not_a_mismatch() {
+    std::thread::Builder::new()
+      .stack_size(8 * 1024 * 1024)
+      .spawn(|| {
+        for depth in [8, MAX_ACTIVE_MAP_RULE_CALLS + 1] {
+          let mut schema = String::from("root = rule0\n");
+          for i in 0..depth {
+            let _ = writeln!(schema, "rule{i} = rule{}", i + 1);
+          }
+          let _ = writeln!(schema, "rule{depth} = {{}}");
+          let cddl = crate::cddl_from_str(&schema, true).unwrap();
+          let mut validator = CBORValidator::new(
+            &cddl,
+            Value::Map(Vec::new()),
+            #[cfg(feature = "additional-controls")]
+            None,
+          );
+          let outcome = Validator::<Error<std::io::Error>>::validate(&mut validator);
+          if depth < MAX_ACTIVE_MAP_RULE_CALLS {
+            assert!(outcome.is_ok());
+          } else {
+            let error = outcome.unwrap_err();
+            assert!(matches!(error, Error::RecursionLimit { .. }));
+            assert!(error.to_string().starts_with("CBOR validation incomplete:"));
+          }
+        }
+      })
+      .unwrap()
+      .join()
+      .unwrap();
+  }
+
+  #[test]
+  fn value_unwrap_budget_does_not_skip_a_later_choice() {
+    for fallback in ["", " / bool"] {
+      let schema = format!("root = item<wrapped>{fallback}\nitem<T> = ~T\nwrapped = #6.100(uint)");
+      let cddl = crate::cddl_from_str(&schema, true).unwrap();
+      let Rule::Type { rule, .. } = &cddl.rules[0] else {
+        panic!("root type");
+      };
+      let mut validator = CBORValidator::new(
+        &cddl,
+        Value::Bool(true),
+        #[cfg(feature = "additional-controls")]
+        None,
+      );
+      Arc::get_mut(&mut validator.map_unwrap_budget).unwrap().work = MapUnwrapWork::new(0);
+      Visitor::<Error<std::io::Error>>::visit_type(&mut validator, &rule.value).unwrap();
+      if fallback.is_empty() {
+        assert!(validator
+          .errors
+          .iter()
+          .any(|error| error.reason == "map unwrap work limit exceeded"));
+      } else {
+        assert!(validator.errors.is_empty());
+      }
+    }
   }
 
   #[test]

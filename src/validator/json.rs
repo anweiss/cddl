@@ -2545,7 +2545,17 @@ impl<'a> JSONValidator<'a> {
     Ok(())
   }
 
-  fn validate_map_inequality(&mut self, controller: &Type2<'a>) -> Result {
+  fn validate_map_inequality(&mut self, target: &Type2<'a>, controller: &Type2<'a>) -> Result {
+    let mut target_validator = self.clone();
+    target_validator.errors.clear();
+    target_validator.state.ctrl = None;
+    target_validator.state.is_ctrl_map_equality = false;
+    target_validator.visit_type2(target)?;
+    if !target_validator.errors.is_empty() {
+      self.errors.append(&mut target_validator.errors);
+      return Ok(());
+    }
+
     let mut candidate = self.clone();
     candidate.errors.clear();
     candidate.state.ctrl = Some(ControlOperator::EQ);
@@ -3585,9 +3595,7 @@ impl<'a> Visitor<'a, '_, Error> for JSONValidator<'a> {
           }
         }
         Type2::Map { .. } => {
-          if let Value::Object(_) = self.json.as_ref() {
-            return self.validate_map_inequality(controller);
-          }
+          return self.validate_map_inequality(target, controller);
         }
         _ => self.add_error(format!(
           "target for .ne operator must be a string, numerical, array or map data type, got {}",
@@ -4465,16 +4473,13 @@ impl<'a> Visitor<'a, '_, Error> for JSONValidator<'a> {
         ..
       } => {
         if let Some(operand) = inline_unwrap_operand(ident, generic_args.as_ref()) {
-          let resolved = self
-            .map_replay_budget
-            .unwrap_work
-            .resolve(
-              self.state.cddl,
-              ident,
-              std::slice::from_ref(operand),
-              MapUnwrapMode::Value,
-            )
-            .map_err(|reason| Error::from_validator(self, reason.into()))?;
+          let resolved = MapUnwrap::keep_limit(self.map_replay_budget.unwrap_work.resolve(
+            self.state.cddl,
+            ident,
+            std::slice::from_ref(operand),
+            MapUnwrapMode::Value,
+          ))
+          .map_err(|reason| Error::from_validator(self, reason.into()))?;
           if let Some(value) = &resolved.value {
             let before = self.errors.len();
             self.visit_type(value)?;

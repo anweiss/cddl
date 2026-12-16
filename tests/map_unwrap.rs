@@ -75,6 +75,8 @@ fn map_inequality_inverts_the_complete_controller_match() {
   let schema = "r = { a: int } .ne { ~excluded }\nexcluded = { a: 1 }";
   check(schema, r#"{"a":1}"#, false);
   check(schema, r#"{"a":2}"#, true);
+  check(schema, r#"{"a":"wrong"}"#, false);
+  check(schema, "true", false);
 }
 
 #[test]
