@@ -26,9 +26,7 @@ pub enum CodegenError {
   ParseError(String),
   /// A Rust type alias cycle cannot be emitted.
   AliasCycle(String),
-  /// A choice can recurse on the same input without consuming a container.
-  NonProgressingChoice(String),
-  /// An opt-in configuration has conflicting type names.
+  /// A requested Rust representation cannot be generated.
   ConfigurationError(String),
   /// Formatting error.
   FmtError(std::fmt::Error),
@@ -39,9 +37,6 @@ impl std::fmt::Display for CodegenError {
     match self {
       CodegenError::ParseError(msg) => write!(f, "CDDL parse error: {}", msg),
       CodegenError::AliasCycle(name) => write!(f, "cyclic type alias involving '{}'", name),
-      CodegenError::NonProgressingChoice(name) => {
-        write!(f, "recursive choice '{name}' does not consume input")
-      }
       CodegenError::ConfigurationError(msg) => write!(f, "codegen configuration error: {}", msg),
       CodegenError::FmtError(e) => write!(f, "formatting error: {}", e),
     }
@@ -1695,9 +1690,10 @@ fn reject_nonprogressing_choices(
       .is_none_or(|reached| reached.contains(&index))
       && targets.iter().any(|&dst| scc_ids[index] == scc_ids[dst])
     {
-      return Err(CodegenError::NonProgressingChoice(
-        def_name(&defs[index]).into(),
-      ));
+      return Err(CodegenError::ConfigurationError(format!(
+        "recursive choice '{}' does not consume input",
+        def_name(&defs[index])
+      )));
     }
   }
   Ok(())
@@ -4984,6 +4980,7 @@ fn render_cbor_choice_body(
   synthesized_other: bool,
 ) -> Result<(), CodegenError> {
   let variants = &variants[..variants.len() - usize::from(synthesized_other)];
+  let alternatives = variants.len();
   let has_tagged_branch = variants
     .iter()
     .any(|variant| choice_wire_tag(variant).is_some() || !variant.wire_tags.is_plain());
@@ -5010,7 +5007,7 @@ fn render_cbor_choice_body(
             let budget = {tag_mod}::CborChoiceBudget::enter().map_err(serde::de::Error::custom)?;
             let value = <ciborium::Value as serde::Deserialize>::deserialize(d)?;
             let weight = {tag_mod}::cbor_weight(&value);
-            budget.buffer(weight).map_err(serde::de::Error::custom)?;"
+            budget.buffer(weight, {alternatives}).map_err(serde::de::Error::custom)?;"
   )?;
   if ordered
     .iter()

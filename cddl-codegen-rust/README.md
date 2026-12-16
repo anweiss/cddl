@@ -150,8 +150,10 @@ and `.size` do not create distinct Rust representations; decoding cannot
 distinguish such alternatives without also validating their constraints.
 
 Generated CBOR choices that buffer wire values share a decoding budget across
-nested types and charge it for each replay. Reaching the limit ends the choice
-search and returns a decoding error.
+nested types and charge it for each replay. The initial allowance accounts
+for the outer choice's width and the supported nesting depth, with a cap
+relative to the buffered input size. Nested choices spend that allowance
+without replenishing it. Exhaustion returns a decoding error.
 Distinct payload types and string literals are retained; colliding Rust variant
 names receive numeric suffixes.
 

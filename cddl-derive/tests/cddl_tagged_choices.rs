@@ -279,6 +279,23 @@ fn recursive_map_choice_round_trips() {
 }
 
 #[test]
+fn linear_recursive_choice_round_trips_beyond_the_shallow_case() {
+  let wire = (0..28).fold(Value::Null, |child, _| {
+    Value::Map(vec![(Value::Text("next".into()), child)])
+  });
+  round_trip::<RecursiveChoice>(&wire);
+}
+
+#[test]
+fn wide_choice_can_reach_its_last_map_alternative() {
+  #[cddl(path = "tests/fixtures/wide_choice.cddl", rule = "wide")]
+  struct Wide;
+
+  let wire = Value::Map(vec![(Value::Text("f65".into()), Value::Integer(1.into()))]);
+  assert!(matches!(round_trip::<Wide>(&wire), Wide::F65(_)));
+}
+
+#[test]
 fn typed_time_keys_keep_numeric_kinds_and_tags() {
   let mut wire = vec![
     (Value::Text("version".into()), Value::Integer(1u8.into())),
@@ -403,16 +420,16 @@ fn buffered_choice_budget_is_shared_by_nested_attempts_and_resets() {
   use __cddl_tag_helpers_ScopedT::CborChoiceBudget as OuterBudget;
   {
     let budget = OuterBudget::enter().unwrap();
-    budget.buffer(1).unwrap();
+    budget.buffer(1, 1).unwrap();
     assert!((0..256).any(|_| {
       NestedBudget::enter()
-        .and_then(|nested| nested.buffer(1))
+        .and_then(|nested| nested.buffer(1, 2048))
         .is_err()
     }));
     assert!(budget.check().is_err());
   }
   let fresh = NestedBudget::enter().unwrap();
-  fresh.buffer(1).unwrap();
+  fresh.buffer(1, 1).unwrap();
   assert!(fresh.charge(1).is_ok());
   assert!(fresh.check().is_ok());
 }
@@ -426,9 +443,9 @@ fn generated_choices_charge_before_replaying_the_buffer() {
   let weight = __cddl_tag_helpers_ScopedT::cbor_weight(&wire);
   {
     let budget = CborChoiceBudget::enter().unwrap();
-    budget.buffer(weight).unwrap();
+    budget.buffer(weight, 0).unwrap();
     // Leave just enough work to buffer the nested choice, not to replay it.
-    budget.charge(63 * weight).unwrap();
+    budget.charge((3 * 64 - 1) * weight).unwrap();
     let error = ciborium::from_reader::<BytesOrInt, _>(bytes.as_slice()).unwrap_err();
     assert!(error
       .to_string()

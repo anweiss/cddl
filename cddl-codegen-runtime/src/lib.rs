@@ -130,6 +130,8 @@ impl<'de> serde::Deserialize<'de> for Epoch {
 }
 
 const LIMIT: &str = "CBOR choice decoding limit exceeded";
+const MAX_CHOICE_DEPTH: usize = 64;
+const MAX_REPLAY_PASSES: usize = 1024;
 
 std::thread_local! {
   static CHOICES: Cell<(usize, usize, bool)> = const { Cell::new((0, 0, false)) };
@@ -142,7 +144,7 @@ impl CborChoiceBudget {
   pub fn enter() -> Result<Self, &'static str> {
     CHOICES.with(|state| {
       let (depth, remaining, exceeded) = state.get();
-      if exceeded || depth >= 64 || (depth > 0 && remaining == 0) {
+      if exceeded || depth >= MAX_CHOICE_DEPTH || (depth > 0 && remaining == 0) {
         state.set((depth, remaining, true));
         return Err(LIMIT);
       }
@@ -151,15 +153,19 @@ impl CborChoiceBudget {
     })
   }
 
-  pub fn buffer(&self, weight: usize) -> Result<(), &'static str> {
+  pub fn buffer(&self, weight: usize, alternatives: usize) -> Result<(), &'static str> {
     CHOICES.with(|state| {
       let (depth, _, exceeded) = state.get();
       if exceeded {
         return Err(LIMIT);
       }
       if depth == 1 {
-        // The initial read is unavoidable; bound all subsequent work.
-        state.set((depth, weight.saturating_mul(64), exceeded));
+        // Allow buffering, replay and wire comparison at each nesting level,
+        // plus replay and comparison of the outer choice's alternatives.
+        let passes = (3 * MAX_CHOICE_DEPTH)
+          .saturating_add(alternatives.saturating_mul(2))
+          .min(MAX_REPLAY_PASSES);
+        state.set((depth, weight.saturating_mul(passes), exceeded));
       } else {
         self.charge(weight)?;
       }
@@ -216,12 +222,12 @@ mod tests {
   #[test]
   fn top_level_replays_spend_the_budget_without_resetting_it() {
     let budget = CborChoiceBudget::enter().unwrap();
-    budget.buffer(3).unwrap();
+    budget.buffer(3, usize::MAX).unwrap();
     let mut attempts = 0;
-    while attempts < 100 && budget.charge(3).is_ok() {
+    while attempts < 2048 && budget.charge(3).is_ok() {
       attempts += 1;
     }
-    assert!((1..100).contains(&attempts));
+    assert!((65..2048).contains(&attempts));
     assert!(budget.check().is_err());
     assert!(budget.charge(1).is_err());
   }

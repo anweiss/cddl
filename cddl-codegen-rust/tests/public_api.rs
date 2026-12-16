@@ -438,7 +438,8 @@ fn recursive_choices_must_consume_input_before_reentering_a_choice() {
   let source = "choice = (reference / null) / tstr\nreference = choice";
   assert!(matches!(
     generate_rust_code(source),
-    Err(CodegenError::NonProgressingChoice(name)) if name == "Choice"
+    Err(CodegenError::ConfigurationError(message))
+      if message == "recursive choice 'Choice' does not consume input"
   ));
   let productive = "choice = { next: reference } / tstr\nreference = choice";
   assert!(generate_rust_code(productive).is_ok());
@@ -452,7 +453,8 @@ fn scoped_generation_rejects_only_reachable_nonprogressing_choices() {
   for root in ["choice", "wrapper"] {
     assert!(matches!(
       generate_rust_code_for_rule(source, root, None, &options),
-      Err(CodegenError::NonProgressingChoice(name)) if name == "Choice"
+      Err(CodegenError::ConfigurationError(message))
+        if message == "recursive choice 'Choice' does not consume input"
     ));
   }
 }
