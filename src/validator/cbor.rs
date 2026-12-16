@@ -31,6 +31,12 @@ use crate::validator::control::{
 /// cbor validation Result
 pub type Result<T> = std::result::Result<(), Error<T>>;
 
+fn first_map_unwrap_limit(errors: &[ValidationError]) -> Option<&'static str> {
+  errors
+    .iter()
+    .find_map(|error| map_unwrap_limit_reason(&error.reason))
+}
+
 const MAX_MAP_UNWRAP_REPLAYS: usize = 4096;
 
 struct MapUnwrapBudget<'a> {
@@ -233,6 +239,12 @@ struct SingleMapEntryClaim<'a> {
   generic_context: Option<GenericEvaluationContext<'a>>,
 }
 
+#[derive(Clone)]
+struct MapEntryCandidates {
+  indices: Vec<usize>,
+  retry_assignment: bool,
+}
+
 #[derive(Eq, Hash, PartialEq)]
 struct NumericTargetIdentity {
   cddl: usize,
@@ -308,6 +320,9 @@ pub struct CBORValidator<'a> {
   // ownership ledger. CBOR key equivalence is a separate validity concern and
   // must never determine whether a pair is available or accounted for.
   claimed_map_entries: Vec<usize>,
+  // Incomplete speculative matches do not matter once coverage is proven.
+  map_pair_limits: HashMap<usize, &'static str>,
+  omitted_map_limit: Option<&'static str>,
   map_unwrap_choices: Option<Arc<Mutex<MapUnwrapChoices>>>,
   map_unwrap_budget: Arc<MapUnwrapBudget<'a>>,
   // Direct non-repeating claims used by physical-pair allocation. Each claim
@@ -327,7 +342,7 @@ pub struct CBORValidator<'a> {
   // Candidate batch produced while visiting one map member's key.
   // `visit_value_member_key_entry` immediately takes this relay field so the
   // physical indices cannot affect a later group entry.
-  map_entry_candidates: Option<Vec<usize>>,
+  map_entry_candidates: Option<MapEntryCandidates>,
   // Whether or not the validator is validating a map entry value
   validating_value: bool,
   range_upper: Option<usize>,
@@ -479,6 +494,8 @@ impl<'a> CBORValidator<'a> {
       object_value: None,
       cut_value: None,
       claimed_map_entries: Vec::new(),
+      map_pair_limits: HashMap::new(),
+      omitted_map_limit: None,
       map_unwrap_choices: None,
       map_unwrap_budget: Arc::default(),
       single_entry_claims: Vec::new(),
@@ -507,6 +524,8 @@ impl<'a> CBORValidator<'a> {
       object_value: None,
       cut_value: None,
       claimed_map_entries: Vec::new(),
+      map_pair_limits: HashMap::new(),
+      omitted_map_limit: None,
       map_unwrap_choices: None,
       map_unwrap_budget: Arc::default(),
       single_entry_claims: Vec::new(),
@@ -535,6 +554,8 @@ impl<'a> CBORValidator<'a> {
       object_value: None,
       cut_value: None,
       claimed_map_entries: Vec::new(),
+      map_pair_limits: HashMap::new(),
+      omitted_map_limit: None,
       map_unwrap_choices: None,
       map_unwrap_budget: Arc::default(),
       single_entry_claims: Vec::new(),
@@ -563,6 +584,8 @@ impl<'a> CBORValidator<'a> {
       object_value: None,
       cut_value: None,
       claimed_map_entries: Vec::new(),
+      map_pair_limits: HashMap::new(),
+      omitted_map_limit: None,
       map_unwrap_choices: None,
       map_unwrap_budget: Arc::default(),
       single_entry_claims: Vec::new(),
@@ -962,13 +985,30 @@ impl<'a> CBORValidator<'a> {
       }
       Type2::Map { .. } => {
         if let Value::Map(_) = &self.cbor {
-          self.state.ctrl = Some(ControlOperator::EQ);
-          self.state.is_ctrl_map_equality = true;
-          self.visit_type2(controller)?;
-          self.state.ctrl = None;
-          self.state.is_ctrl_map_equality = false;
-          return Ok(());
+          if self.state.is_member_key {
+            return self.validate_map_control_keys::<T>(target, controller, ControlOperator::EQ);
+          }
+          let mut probe = self.clone();
+          probe.errors.clear();
+          probe.state.ctrl = None;
+          probe.state.is_ctrl_map_equality = false;
+          probe.visit_type2(target)?;
+          if !probe.errors.is_empty() {
+            self.errors.append(&mut probe.errors);
+            return Ok(());
+          }
+          let ctrl = self.state.ctrl.replace(ControlOperator::EQ);
+          // Closed-map matching checks actual coverage, including repetitions.
+          let equality = std::mem::replace(&mut self.state.is_ctrl_map_equality, false);
+          let result = self.visit_type2(controller);
+          self.state.ctrl = ctrl;
+          self.state.is_ctrl_map_equality = equality;
+          return result;
         }
+        self.add_error(format!(
+          "expected map object {}, got {:?}",
+          target, self.cbor
+        ));
       }
       _ => self.add_error(format!(
         "target for .eq operator must be a string, numerical, array or map data type, got {}",
@@ -987,7 +1027,7 @@ impl<'a> CBORValidator<'a> {
     cbor::Error<T>: From<cbor::Error<std::io::Error>>,
   {
     if self.state.is_member_key && matches!(self.cbor, Value::Map(_)) {
-      return self.validate_map_inequality_key::<T>(target, controller);
+      return self.validate_map_control_keys::<T>(target, controller, ControlOperator::NE);
     }
     let mut target_validator = self.clone();
     target_validator.errors.clear();
@@ -1002,7 +1042,7 @@ impl<'a> CBORValidator<'a> {
     let mut candidate = self.clone();
     candidate.errors.clear();
     candidate.state.ctrl = Some(ControlOperator::EQ);
-    candidate.state.is_ctrl_map_equality = true;
+    candidate.state.is_ctrl_map_equality = false;
     candidate.numeric_context.enter_negative(&self.state);
     candidate.visit_type2(controller)?;
     if candidate.errors.is_empty() {
@@ -1017,10 +1057,11 @@ impl<'a> CBORValidator<'a> {
     Ok(())
   }
 
-  fn validate_map_inequality_key<T: std::fmt::Debug + 'static>(
+  fn validate_map_control_keys<T: std::fmt::Debug + 'static>(
     &mut self,
     target: &Type2<'a>,
     controller: &Type2<'a>,
+    control: ControlOperator,
   ) -> visitor::Result<Error<T>>
   where
     cbor::Error<T>: From<cbor::Error<std::io::Error>>,
@@ -1031,7 +1072,6 @@ impl<'a> CBORValidator<'a> {
     let (min, max) = occurrence_bounds(self.state.occurrence);
     let single_cut = max == Some(1) && self.state.is_cut_present;
     let mut candidates = Vec::new();
-    let mut incomplete = None;
     for (index, (key, value)) in entries.iter().enumerate() {
       if !matches!(key, Value::Map(_))
         || !Self::is_unconsumed_map_entry(index, &self.claimed_map_entries)
@@ -1040,7 +1080,11 @@ impl<'a> CBORValidator<'a> {
       }
       let mut probe = self.new_with_recursion_state(key.clone());
       probe.state.data_location = key_probe_location(&self.state.data_location, key);
-      probe.validate_map_inequality::<T>(target, controller)?;
+      if control == ControlOperator::EQ {
+        probe.validate_equality_control::<T>(target, controller)?;
+      } else {
+        probe.validate_map_inequality::<T>(target, controller)?;
+      }
       if probe.errors.is_empty() {
         if single_cut {
           let entry = (index, key.clone(), value.clone());
@@ -1048,24 +1092,19 @@ impl<'a> CBORValidator<'a> {
           return Ok(());
         }
         candidates.push(index);
-      } else {
-        incomplete = incomplete.or_else(|| {
-          probe
-            .errors
-            .iter()
-            .find_map(|e| map_unwrap_limit_reason(&e.reason))
-        });
+      } else if let Some(reason) = first_map_unwrap_limit(&probe.errors) {
+        self.map_pair_limits.entry(index).or_insert(reason);
       }
     }
-    if let Some(reason) = incomplete {
-      self.record_unwrap_diagnostic(reason, candidates.len() < min);
-    }
     if !single_cut {
-      self.map_entry_candidates = Some(candidates);
+      self.map_entry_candidates = Some(MapEntryCandidates {
+        indices: candidates,
+        retry_assignment: true,
+      });
     } else if min != 0 {
       self.add_error(format!(
-        "map requires entry key matching {} .ne {}",
-        target, controller
+        "map requires entry key matching {} {} {}",
+        target, control, controller
       ));
     } else {
       self.claim_single_map_entry(None, true);
@@ -1413,6 +1452,7 @@ impl<'a> CBORValidator<'a> {
         self.errors.extend(errors);
       } else {
         fallback.get_or_insert(index);
+        self.defer_map_pair_limit(index, &errors);
         value_errors = errors;
       }
     }
@@ -1721,7 +1761,7 @@ impl<'a> CBORValidator<'a> {
   fn validate_member_candidate_values<T: std::fmt::Debug + 'static>(
     &mut self,
     entry: &ValueMemberKeyEntry<'a>,
-    candidates: Vec<usize>,
+    candidates: MapEntryCandidates,
     current_location: String,
   ) -> visitor::Result<Error<T>>
   where
@@ -1729,23 +1769,31 @@ impl<'a> CBORValidator<'a> {
   {
     let (_, min, max) = choice_member_occurrence(entry, self.state.occurrence);
     if max != Some(1) {
-      return self.validate_repeating_member_values::<T>(entry, candidates, current_location);
+      return self.validate_repeating_member_values::<T>(
+        entry,
+        candidates.indices,
+        current_location,
+      );
     }
     self.state.occurrence = None;
-    let Value::Map(entries) = &self.cbor else {
-      return Ok(());
-    };
     let mut value_errors = Vec::new();
-    for index in candidates {
+    for index in candidates.indices {
+      let Value::Map(entries) = &self.cbor else {
+        return Ok(());
+      };
       let (key, value) = &entries[index];
       let errors = self.map_value_errors::<T>(&entry.entry_type, key, value)?;
       if errors.is_empty() {
         self.claim_choice_key_pair(index, entry, true, false);
         return Ok(());
       }
+      self.defer_map_pair_limit(index, &errors);
       if value_errors.is_empty() {
         value_errors = errors;
       }
+    }
+    if candidates.retry_assignment && self.retry_map_candidate_assignment::<T>(entry)? {
+      return Ok(());
     }
     if min != 0 {
       if value_errors.is_empty() {
@@ -1755,6 +1803,43 @@ impl<'a> CBORValidator<'a> {
       }
     }
     Ok(())
+  }
+
+  fn retry_map_candidate_assignment<T: std::fmt::Debug + 'static>(
+    &mut self,
+    entry: &ValueMemberKeyEntry<'a>,
+  ) -> std::result::Result<bool, Error<T>>
+  where
+    cbor::Error<T>: From<cbor::Error<std::io::Error>>,
+  {
+    if self.probing_single_entry_assignment
+      || Self::member_key_has_cut(entry)
+      || !self.single_entry_claims.iter().any(|claim| {
+        claim
+          .entry
+          .as_ref()
+          .is_some_and(|entry| !Self::member_key_has_cut(entry))
+      })
+    {
+      return Ok(false);
+    }
+    let Value::Map(entries) = &self.cbor else {
+      return Ok(false);
+    };
+    for index in 0..entries.len() {
+      if !self.claimed_map_entries.contains(&index)
+        && self.reassign_choice_key_pair::<T>(index, entry)?
+      {
+        return Ok(true);
+      }
+    }
+    Ok(false)
+  }
+
+  fn defer_map_pair_limit(&mut self, index: usize, errors: &[ValidationError]) {
+    if let Some(reason) = first_map_unwrap_limit(errors) {
+      self.map_pair_limits.entry(index).or_insert(reason);
+    }
   }
 
   fn validate_repeating_member_values<T: std::fmt::Debug + 'static>(
@@ -1805,6 +1890,8 @@ impl<'a> CBORValidator<'a> {
       if cv.errors.is_empty() {
         self.claimed_map_entries.push(entry_index);
         match_count += 1;
+      } else {
+        self.defer_map_pair_limit(entry_index, &cv.errors);
       }
     }
 
@@ -2424,11 +2511,11 @@ impl<'a> CBORValidator<'a> {
       result?;
       if self.errors.len() > checkpoint.errors.len() {
         let errors = self.errors.split_off(checkpoint.errors.len());
-        *self = checkpoint;
         if matched < min {
+          *self = checkpoint;
           self.extend_unique_errors(errors);
         } else {
-          self.omit_optional_unwrap_attempt(prior_block);
+          self.rollback_optional_map_group(checkpoint, prior_block, &errors);
         }
         return Ok(());
       }
@@ -2530,7 +2617,19 @@ impl<'a> CBORValidator<'a> {
       .blocked
   }
 
-  fn omit_optional_unwrap_attempt(&self, prior_block: Option<&'static str>) {
+  fn rollback_optional_map_group(
+    &mut self,
+    checkpoint: Self,
+    prior_block: Option<&'static str>,
+    errors: &[ValidationError],
+  ) {
+    let pair_limits = std::mem::take(&mut self.map_pair_limits);
+    let omitted_map_limit = self
+      .omitted_map_limit
+      .or_else(|| first_map_unwrap_limit(errors));
+    *self = checkpoint;
+    self.map_pair_limits.extend(pair_limits);
+    self.omitted_map_limit = self.omitted_map_limit.or(omitted_map_limit);
     if let Some(search) = &self.map_unwrap_choices {
       search
         .lock()
@@ -2577,8 +2676,8 @@ impl<'a> CBORValidator<'a> {
         let prior_block = self.unwrap_block();
         walk_group_entry(self, entry)?;
         if self.errors.len() > checkpoint.errors.len() {
-          *self = checkpoint;
-          self.omit_optional_unwrap_attempt(prior_block);
+          let errors = self.errors.split_off(checkpoint.errors.len());
+          self.rollback_optional_map_group(checkpoint, prior_block, &errors);
         } else {
           self.state.occurrence = checkpoint.state.occurrence;
         }
@@ -3142,9 +3241,10 @@ impl<'a> CBORValidator<'a> {
       let result = self.visit_group_choice(choice);
       self.map_unwrap_choices = previous;
       result?;
-      return Ok(
-        self.errors.is_empty() && (self.check_unclaimed_map_pairs(keys) || self.errors.is_empty()),
-      );
+      let committed =
+        self.errors.is_empty() && (self.check_unclaimed_map_pairs(keys) || self.errors.is_empty());
+      self.report_failed_map_limit(keys);
+      return Ok(committed);
     }
     let checkpoint = self.clone();
     let search = Arc::new(Mutex::new(MapUnwrapChoices {
@@ -3172,6 +3272,7 @@ impl<'a> CBORValidator<'a> {
           return Ok(true);
         }
       }
+      self.report_failed_map_limit(keys);
       failures.extend(
         self
           .errors
@@ -3220,6 +3321,21 @@ impl<'a> CBORValidator<'a> {
       }
     }
     has_parent_visible_unexpected_key
+  }
+
+  fn report_failed_map_limit(&mut self, keys: &[Value]) {
+    if self.errors.is_empty()
+      || (self.map_pair_limits.is_empty() && self.omitted_map_limit.is_none())
+    {
+      return;
+    }
+    let limit = (0..keys.len())
+      .filter(|index| Self::is_unconsumed_map_entry(*index, &self.claimed_map_entries))
+      .find_map(|index| self.map_pair_limits.get(&index).copied())
+      .or(self.omitted_map_limit);
+    if let Some(reason) = limit {
+      self.add_error(reason.into());
+    }
   }
 }
 
@@ -5561,7 +5677,10 @@ where
             };
 
             if let Some(map_entry_candidates) = matches {
-              self.map_entry_candidates = Some(map_entry_candidates);
+              self.map_entry_candidates = Some(MapEntryCandidates {
+                indices: map_entry_candidates,
+                retry_assignment: false,
+              });
               return Ok(());
             }
 
@@ -5696,6 +5815,10 @@ where
             // pair, not the key alone (RFC 8610 §3.5.4). If its selected
             // value fails and no alternative assignment works, leave the
             // pair available to a later member and take the zero-width path.
+            let index = self.single_entry_claims[claim_position].entry_index;
+            if let Some(reason) = first_map_unwrap_limit(&self.errors[entry_error_count..]) {
+              self.map_pair_limits.entry(index).or_insert(reason);
+            }
             self.remove_single_map_entry_claim(claim_position);
             self.errors.truncate(entry_error_count);
             self.state.advance_to_next_entry = true;
@@ -5793,6 +5916,8 @@ where
           self.active_single_entry_claim = None;
         }
         self.errors.append(&mut cv.errors);
+        self.map_pair_limits.extend(cv.map_pair_limits);
+        self.omitted_map_limit = self.omitted_map_limit.or(cv.omitted_map_limit);
 
         return Ok(());
       }
@@ -7078,6 +7203,48 @@ mod tests {
       } else {
         assert!(validator.errors.is_empty());
       }
+    }
+  }
+
+  #[test]
+  fn map_unwrap_budget_survives_uncovered_pairs() {
+    for (controller, incomplete) in [
+      ("? (a: item<wrapped>), b: bool", true),
+      ("+ tstr => (bool / item<wrapped>)", true),
+      ("+ (tstr / uint) => (bool / item<wrapped>)", true),
+      ("+ (tstr / uint) => (bool / item<wrapped>), a: uint", false),
+    ] {
+      let schema = format!(
+        "root = {{ * tstr => any }} .ne {{ {controller} }}\nitem<T> = ~T\nwrapped = #6.100(uint)"
+      );
+      let cddl = crate::cddl_from_str(&schema, true).unwrap();
+      let Rule::Type { rule, .. } = &cddl.rules[0] else {
+        panic!("root type");
+      };
+      let mut validator = CBORValidator::new(
+        &cddl,
+        Value::Map(vec![
+          (Value::Text("a".into()), Value::Integer(1.into())),
+          (Value::Text("b".into()), Value::Bool(true)),
+        ]),
+        #[cfg(feature = "additional-controls")]
+        None,
+      );
+      Arc::get_mut(&mut validator.map_unwrap_budget).unwrap().work = MapUnwrapWork::new(0);
+      Visitor::<Error<std::io::Error>>::visit_type(&mut validator, &rule.value).unwrap();
+      let expected = if incomplete {
+        "map unwrap work limit exceeded"
+      } else {
+        "map must not match the .ne controller"
+      };
+      assert!(
+        validator
+          .errors
+          .iter()
+          .any(|error| error.reason == expected),
+        "{controller}: {:?}",
+        validator.errors
+      );
     }
   }
 

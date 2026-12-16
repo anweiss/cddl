@@ -24,6 +24,12 @@ use serde_json::Value;
 
 mod map_proofs;
 
+fn first_map_unwrap_limit(errors: &[ValidationError]) -> Option<&'static str> {
+  errors
+    .iter()
+    .find_map(|error| map_unwrap_limit_reason(&error.reason))
+}
+
 /// Finds an augmenting path in the claim-to-pair compatibility graph; the
 /// DFS form of Kuhn's maximum bipartite matching.
 fn augment_choice_assignment(
@@ -540,8 +546,8 @@ pub struct JSONValidator<'a> {
   // Complete pairs claimed by single-occurrence members, retried as a
   // one-to-one assignment when a later member finds no pair
   member_claims: Vec<MemberClaim<'a>>,
-  // Value mismatches from optional members remain inactive unless their
-  // exact object pair is still unclaimed at the final coverage check.
+  // Optional value mismatches and incomplete probes only matter when
+  // their object pair is still unclaimed at the final coverage check.
   deferred_map_errors: Vec<(String, ValidationError)>,
   // Key of the pair relayed through object_value, retained so the member
   // can record a movable claim once the value validates
@@ -1273,6 +1279,7 @@ impl<'a> JSONValidator<'a> {
         }
         self.errors.extend(errors);
       } else {
+        self.defer_candidate_limits(key, &errors);
         value_errors = errors;
       }
     }
@@ -1584,14 +1591,27 @@ impl<'a> JSONValidator<'a> {
       },
       _ => None,
     });
-    if !member_key_is_cut(entry)
-      && occurrence_bounds(entry.occur.as_ref().map(|occur| occur.occur)).0 == 0
-    {
+    if !member_key_is_cut(entry) {
+      let optional = occurrence_bounds(entry.occur.as_ref().map(|occur| occur.occur)).0 == 0;
       if let Some(key) = key {
-        self
-          .deferred_map_errors
-          .extend(errors.iter().cloned().map(|error| (key.to_owned(), error)));
+        self.deferred_map_errors.extend(
+          errors
+            .iter()
+            .filter(|error| optional || map_unwrap_limit_reason(&error.reason).is_some())
+            .map(|error| (key.to_owned(), error.clone())),
+        );
       }
+    }
+  }
+
+  fn defer_candidate_limits(&mut self, key: &str, errors: &[ValidationError]) {
+    if let Some(error) = errors
+      .iter()
+      .find(|error| map_unwrap_limit_reason(&error.reason).is_some())
+    {
+      self
+        .deferred_map_errors
+        .push((key.to_owned(), error.clone()));
     }
   }
 
@@ -1699,6 +1719,15 @@ impl<'a> JSONValidator<'a> {
       let matched_before_coverage = self.errors.len() == error_count;
       if matched_before_coverage || !self.map_traversal_pruned() {
         self.validate_map_coverage(keys);
+      } else if let Some(reason) = self.deferred_map_errors.iter().find_map(|(key, error)| {
+        (!self
+          .validated_keys
+          .as_ref()
+          .is_some_and(|keys| keys.contains(key)))
+        .then(|| map_unwrap_limit_reason(&error.reason))
+        .flatten()
+      }) {
+        self.add_error(reason.into());
       }
       let blocked = search
         .lock()
@@ -1753,8 +1782,9 @@ impl<'a> JSONValidator<'a> {
     if result.is_err() {
       self.restore_map_checkpoint(checkpoint);
     } else if self.errors.len() > checkpoint.errors.len() {
+      let child_limit = first_map_unwrap_limit(&self.errors[checkpoint.errors.len()..]);
       self.rollback_optional_map_checkpoint(checkpoint);
-      self.omit_optional_unwrap_attempt(prior_block);
+      self.omit_optional_unwrap_attempt(prior_block, child_limit);
     }
     self.state.occurrence = None;
     result
@@ -1904,13 +1934,19 @@ impl<'a> JSONValidator<'a> {
       .blocked
   }
 
-  fn omit_optional_unwrap_attempt(&self, prior_block: Option<&'static str>) {
+  fn omit_optional_unwrap_attempt(
+    &mut self,
+    prior_block: Option<&'static str>,
+    child_limit: Option<&'static str>,
+  ) {
     if let Some(search) = &self.map_choice_search {
-      search
-        .lock()
-        .expect("map choice search lock")
-        .unwrap_diagnostics
-        .omit_optional_attempt(prior_block);
+      let mut search = search.lock().expect("map choice search lock");
+      search.unwrap_diagnostics.omit_optional_attempt(prior_block);
+      if let Some(reason) = child_limit {
+        search.unwrap_diagnostics.record(reason, false);
+      }
+    } else if let Some(reason) = child_limit {
+      self.add_error(reason.into());
     }
   }
 
@@ -1946,8 +1982,9 @@ impl<'a> JSONValidator<'a> {
       }
       if self.errors.len() > checkpoint.errors.len() {
         if count >= min {
+          let child_limit = first_map_unwrap_limit(&self.errors[checkpoint.errors.len()..]);
           self.rollback_optional_map_checkpoint(checkpoint);
-          self.omit_optional_unwrap_attempt(prior_block);
+          self.omit_optional_unwrap_attempt(prior_block, child_limit);
         } else {
           let errors = self.errors.split_off(checkpoint.errors.len());
           self.rollback_optional_map_checkpoint(checkpoint);
@@ -2529,13 +2566,24 @@ impl<'a> JSONValidator<'a> {
       }
       Type2::Map { .. } => {
         if let Value::Object(_) = self.json.as_ref() {
-          self.state.ctrl = Some(ControlOperator::EQ);
-          self.state.is_ctrl_map_equality = true;
-          self.visit_type2(controller)?;
-          self.state.ctrl = None;
-          self.state.is_ctrl_map_equality = false;
-          return Ok(());
+          let mut probe = self.clone();
+          probe.errors.clear();
+          probe.state.ctrl = None;
+          probe.state.is_ctrl_map_equality = false;
+          probe.visit_type2(target)?;
+          if !probe.errors.is_empty() {
+            self.errors.append(&mut probe.errors);
+            return Ok(());
+          }
+          let ctrl = self.state.ctrl.replace(ControlOperator::EQ);
+          // Closed-map matching checks actual coverage, including repetitions.
+          let equality = std::mem::replace(&mut self.state.is_ctrl_map_equality, false);
+          let result = self.visit_type2(controller);
+          self.state.ctrl = ctrl;
+          self.state.is_ctrl_map_equality = equality;
+          return result;
         }
+        self.add_error(format!("expected map object {}, got {}", target, self.json));
       }
       _ => self.add_error(format!(
         "target for .eq operator must be a string, numerical, array or map data type, got {}",
@@ -2559,7 +2607,7 @@ impl<'a> JSONValidator<'a> {
     let mut candidate = self.clone();
     candidate.errors.clear();
     candidate.state.ctrl = Some(ControlOperator::EQ);
-    candidate.state.is_ctrl_map_equality = true;
+    candidate.state.is_ctrl_map_equality = false;
     candidate.numeric_context.enter_negative(&self.state);
     candidate.visit_type2(controller)?;
     if candidate.errors.is_empty() {

@@ -54,6 +54,43 @@ fn value_unwrap_budget_does_not_skip_a_later_choice() {
 
 #[cfg_attr(target_arch = "wasm32", wasm_bindgen_test::wasm_bindgen_test)]
 #[cfg_attr(not(target_arch = "wasm32"), test)]
+fn map_unwrap_budget_survives_uncovered_pairs() {
+  for (controller, incomplete) in [
+    ("? (a: item<wrapped>), b: bool", true),
+    ("+ tstr => (bool / item<wrapped>)", true),
+    ("+ (tstr / uint) => (bool / item<wrapped>)", true),
+    ("+ (tstr / uint) => (bool / item<wrapped>), a: uint", false),
+  ] {
+    let schema = format!(
+      "root = {{ * tstr => any }} .ne {{ {controller} }}\nitem<T> = ~T\nwrapped = #6.100(uint)"
+    );
+    let cddl = cddl_from_pest_str(&schema).unwrap();
+    let Rule::Type { rule, .. } = &cddl.rules[0] else {
+      panic!("root type");
+    };
+    let mut validator = limited_validator(&cddl, serde_json::json!({"a": 1, "b": true}), 0);
+    Arc::get_mut(&mut validator.map_replay_budget)
+      .unwrap()
+      .unwrap_work = MapUnwrapWork::new(0);
+    validator.visit_type(&rule.value).unwrap();
+    let expected = if incomplete {
+      "map unwrap work limit exceeded"
+    } else {
+      "map must not match the .ne controller"
+    };
+    assert!(
+      validator
+        .errors
+        .iter()
+        .any(|error| error.reason == expected),
+      "{controller}: {:?}",
+      validator.errors
+    );
+  }
+}
+
+#[cfg_attr(target_arch = "wasm32", wasm_bindgen_test::wasm_bindgen_test)]
+#[cfg_attr(not(target_arch = "wasm32"), test)]
 fn map_replay_identical_claims_share_probes_but_not_generic_bindings() {
   let cddl =
     cddl_from_pest_str("root = { tstr => uint } integer = uint text-value = tstr").unwrap();

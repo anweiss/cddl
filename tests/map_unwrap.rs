@@ -68,6 +68,11 @@ fn map_equality_counts_unwrapped_members() {
   check(schema, r#"{"a":1,"b":2}"#, true);
   check(schema, r#"{"a":1}"#, false);
   check(schema, r#"{"a":1,"b":3}"#, false);
+  let different = "r = { a: 1 } .eq { ~members }\nmembers = { a: 2 }";
+  check(different, r#"{"a":2}"#, false);
+  let repeated = "r = { * tstr => int } .eq { + tstr => 1 }";
+  check(repeated, r#"{"a":1,"b":1}"#, true);
+  check(repeated, r#"{"a":1,"b":2}"#, false);
 }
 
 #[test]
@@ -89,6 +94,21 @@ fn cbor_map_inequality_matches_individual_keys_and_claims_their_values() {
     (
       "({ a: int } .ne { a: 1 }) => tstr",
       vec![(key(2), text("ok"))],
+      true,
+    ),
+    (
+      "any => tstr, ({ a: int } .ne { a: 1 }) => tstr",
+      vec![(key(2), text("ok")), (Value::Bool(false), text("other"))],
+      true,
+    ),
+    (
+      "({ a: 1 } .eq { a: int }) => tstr",
+      vec![(key(2), text("wrong"))],
+      false,
+    ),
+    (
+      "({ a: 1 } .eq { a: int }) => tstr",
+      vec![(key(1), text("ok"))],
       true,
     ),
     (
