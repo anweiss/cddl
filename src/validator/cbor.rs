@@ -879,6 +879,8 @@ impl<'a> CBORValidator<'a> {
     }
     let checkpoint = self.clone();
     let mut errors = Vec::new();
+    let mut pair_limits = HashMap::new();
+    let mut incomplete = None;
     for entry in entries {
       let mut candidate = checkpoint.clone();
       candidate.errors.clear();
@@ -888,8 +890,12 @@ impl<'a> CBORValidator<'a> {
         *self = candidate;
         return Ok(true);
       }
+      pair_limits.extend(candidate.map_pair_limits);
+      incomplete = incomplete.or(candidate.omitted_map_limit);
       errors.extend(candidate.errors);
     }
+    self.map_pair_limits.extend(pair_limits);
+    self.omitted_map_limit = self.omitted_map_limit.or(incomplete);
     self.extend_unique_errors(errors);
     Ok(false)
   }
@@ -2507,7 +2513,7 @@ impl<'a> CBORValidator<'a> {
       if self.errors.len() > checkpoint.errors.len() {
         let errors = self.errors.split_off(checkpoint.errors.len());
         if matched < min {
-          *self = checkpoint;
+          self.restore_map_checkpoint_with_limits(checkpoint);
           self.extend_unique_errors(errors);
         } else {
           self.rollback_optional_map_group(checkpoint, prior_block, &errors);
@@ -2618,13 +2624,10 @@ impl<'a> CBORValidator<'a> {
     prior_block: Option<&'static str>,
     errors: &[ValidationError],
   ) {
-    let pair_limits = std::mem::take(&mut self.map_pair_limits);
-    let omitted_map_limit = self
+    self.omitted_map_limit = self
       .omitted_map_limit
       .or_else(|| first_map_unwrap_limit(errors));
-    *self = checkpoint;
-    self.map_pair_limits.extend(pair_limits);
-    self.omitted_map_limit = self.omitted_map_limit.or(omitted_map_limit);
+    self.restore_map_checkpoint_with_limits(checkpoint);
     if let Some(search) = &self.map_unwrap_choices {
       search
         .lock()
@@ -2632,6 +2635,14 @@ impl<'a> CBORValidator<'a> {
         .unwrap_diagnostics
         .omit_optional_attempt(prior_block);
     }
+  }
+
+  fn restore_map_checkpoint_with_limits(&mut self, mut checkpoint: Self) {
+    checkpoint
+      .map_pair_limits
+      .extend(std::mem::take(&mut self.map_pair_limits));
+    checkpoint.omitted_map_limit = checkpoint.omitted_map_limit.or(self.omitted_map_limit);
+    *self = checkpoint;
   }
 
   fn visit_closed_group_entry<T: std::fmt::Debug + 'static>(
@@ -3323,31 +3334,29 @@ impl<'a> CBORValidator<'a> {
 
     self.state.is_ctrl_map_equality = false;
 
-    if map_keys.is_none() {
+    let Some(keys) = map_keys else {
       if let Some(index) = self.planned_map_choice(group.group_choices.len()) {
         let choice = group.group_choices.get(index).ok_or_else(|| {
           Error::from_validator(self, "invalid map group-choice replay index".into())
         })?;
         return self.visit_group_choice(choice);
       }
-    }
+      self.visit_isolated_alternatives::<T, _, _>(&group.group_choices, |candidate, choice| {
+        candidate.visit_group_choice(choice)
+      })?;
+      return Ok(());
+    };
 
     let initial_error_count = self.errors.len();
     let checkpoint = self.clone();
     let mut choice_errors = Vec::new();
-    let retry_uncovered = map_keys.is_some()
-      && group.group_choices.len() > 1
-      && self.replays_map_choices(&group.group_choices);
+    let retry_uncovered =
+      group.group_choices.len() > 1 && self.replays_map_choices(&group.group_choices);
 
     for group_choice in group.group_choices.iter() {
       let mut candidate = checkpoint.clone();
       candidate.errors.clear();
-      let committed = if let Some(keys) = map_keys {
-        candidate.visit_map_choice(group_choice, keys, retry_uncovered)?
-      } else {
-        candidate.visit_group_choice(group_choice)?;
-        candidate.errors.is_empty()
-      };
+      let committed = candidate.visit_map_choice(group_choice, keys, retry_uncovered)?;
       if committed {
         let errors = std::mem::replace(&mut candidate.errors, checkpoint.errors.clone());
         candidate.extend_unique_errors(errors);
@@ -7221,6 +7230,52 @@ mod tests {
   std::thread_local! {
     pub(super) static NUMERIC_TARGET_PROBE_MISSES: std::cell::Cell<usize> =
       const { std::cell::Cell::new(0) };
+  }
+
+  #[test]
+  fn failed_map_group_attempts_preserve_deferred_diagnostics() {
+    let cddl = crate::cddl_from_str("root = {}", true).unwrap();
+    let validator = CBORValidator::new(
+      &cddl,
+      Value::Map(vec![(Value::Text("a".into()), Value::Bool(true))]),
+      #[cfg(feature = "additional-controls")]
+      None,
+    );
+    let incomplete_group = |candidate: &mut CBORValidator<'_>| {
+      candidate.map_pair_limits.insert(0, MAP_UNWRAP_DEPTH_ERROR);
+      candidate.add_error("expected a group occurrence".into());
+      Ok(())
+    };
+
+    let mut required = validator.clone();
+    required
+      .visit_map_group_with_occurrence::<std::io::Error, _>(1, Some(1), incomplete_group)
+      .unwrap();
+    assert_eq!(
+      required.map_pair_limits.get(&0),
+      Some(&MAP_UNWRAP_DEPTH_ERROR)
+    );
+
+    for complete_alternative in [false, true] {
+      let mut alternatives = validator.clone();
+      let matched = alternatives
+        .visit_isolated_alternatives::<std::io::Error, _, _>(
+          &[false, complete_alternative],
+          |candidate, complete| {
+            if *complete {
+              Ok(())
+            } else {
+              incomplete_group(candidate)
+            }
+          },
+        )
+        .unwrap();
+      assert_eq!(matched, complete_alternative);
+      assert_eq!(
+        alternatives.map_pair_limits.get(&0),
+        (!complete_alternative).then_some(&MAP_UNWRAP_DEPTH_ERROR)
+      );
+    }
   }
 
   #[test]
