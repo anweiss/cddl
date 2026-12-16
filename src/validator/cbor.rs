@@ -2939,6 +2939,11 @@ impl<'a> CBORValidator<'a> {
     if cv.errors.is_empty() {
       Ok(Some(cursor + 1))
     } else {
+      ctx.unwrap_limit = ctx.unwrap_limit.or_else(|| {
+        cv.errors
+          .iter()
+          .find_map(|error| map_unwrap_limit_reason(&error.reason))
+      });
       ctx.note_failure(cursor, cv.errors);
       Ok(None)
     }
@@ -6927,21 +6932,28 @@ mod tests {
 
   #[test]
   fn value_unwrap_budget_does_not_skip_a_later_choice() {
-    for fallback in ["", " / bool"] {
-      let schema = format!("root = item<wrapped>{fallback}\nitem<T> = ~T\nwrapped = #6.100(uint)");
+    let boolean = Value::Bool(true);
+    let array = Value::Array(vec![boolean.clone()]);
+    for (root, input, incomplete) in [
+      ("item<wrapped>", boolean.clone(), true),
+      ("item<wrapped> / bool", boolean, false),
+      ("[item<wrapped> // uint]", array.clone(), true),
+      ("[item<wrapped> // bool]", array, false),
+    ] {
+      let schema = format!("root = {root}\nitem<T> = ~T\nwrapped = #6.100(uint)");
       let cddl = crate::cddl_from_str(&schema, true).unwrap();
       let Rule::Type { rule, .. } = &cddl.rules[0] else {
         panic!("root type");
       };
       let mut validator = CBORValidator::new(
         &cddl,
-        Value::Bool(true),
+        input,
         #[cfg(feature = "additional-controls")]
         None,
       );
       Arc::get_mut(&mut validator.map_unwrap_budget).unwrap().work = MapUnwrapWork::new(0);
       Visitor::<Error<std::io::Error>>::visit_type(&mut validator, &rule.value).unwrap();
-      if fallback.is_empty() {
+      if incomplete {
         assert!(validator
           .errors
           .iter()

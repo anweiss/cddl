@@ -3183,6 +3183,11 @@ impl<'a> JSONValidator<'a> {
     if jv.errors.is_empty() {
       Ok(Some(cursor + 1))
     } else {
+      ctx.unwrap_limit = ctx.unwrap_limit.or_else(|| {
+        jv.errors
+          .iter()
+          .find_map(|error| map_unwrap_limit_reason(&error.reason))
+      });
       ctx.note_failure(cursor, jv.errors);
       Ok(None)
     }

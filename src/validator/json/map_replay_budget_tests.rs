@@ -13,18 +13,23 @@ fn limited_validator<'a>(cddl: &'a CDDL<'a>, json: Value, limit: usize) -> JSONV
 #[cfg_attr(target_arch = "wasm32", wasm_bindgen_test::wasm_bindgen_test)]
 #[cfg_attr(not(target_arch = "wasm32"), test)]
 fn value_unwrap_budget_does_not_skip_a_later_choice() {
-  for fallback in ["", " / bool"] {
-    let schema = format!("root = item<wrapped>{fallback}\nitem<T> = ~T\nwrapped = #6.100(uint)");
+  for (root, input, incomplete) in [
+    ("item<wrapped>", serde_json::json!(true), true),
+    ("item<wrapped> / bool", serde_json::json!(true), false),
+    ("[item<wrapped> // uint]", serde_json::json!([true]), true),
+    ("[item<wrapped> // bool]", serde_json::json!([true]), false),
+  ] {
+    let schema = format!("root = {root}\nitem<T> = ~T\nwrapped = #6.100(uint)");
     let cddl = cddl_from_pest_str(&schema).unwrap();
     let Rule::Type { rule, .. } = &cddl.rules[0] else {
       panic!("root type");
     };
-    let mut validator = limited_validator(&cddl, Value::Bool(true), 0);
+    let mut validator = limited_validator(&cddl, input, 0);
     Arc::get_mut(&mut validator.map_replay_budget)
       .unwrap()
       .unwrap_work = MapUnwrapWork::new(0);
     validator.visit_type(&rule.value).unwrap();
-    if fallback.is_empty() {
+    if incomplete {
       assert!(validator
         .errors
         .iter()

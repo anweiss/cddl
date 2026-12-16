@@ -360,6 +360,7 @@ pairs. Generic group children inherit these markers and the claim ledger, so
 they may revisit a name after consuming another pair. A same-position revisit
 without progress is still a cycle. The limit of 64 active named-rule visits at
 one map location bounds productive recursion separately from map replay.
+Exhausting it returns `cbor::Error::RecursionLimit`, not an instance mismatch.
 
 CBOR feature gates run before primitive-domain prefilters. Disabled features,
 including an unspecified feature set, skip their target as before; enabled
