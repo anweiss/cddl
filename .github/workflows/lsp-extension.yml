@@ -53,7 +53,5 @@ jobs:
           npm run webpack
 
       - name: Run unit tests and integration tests
-        uses: GabrielBB/xvfb-action@v1.7
-        with:
-          working-directory: ./cddl-lsp
-          run: npm test
+        working-directory: ./cddl-lsp
+        run: xvfb-run -a npm test
