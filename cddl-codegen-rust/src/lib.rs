@@ -531,10 +531,19 @@ fn has_wire_payload(def: &RustTypeDef) -> bool {
   }
   match def {
     RustTypeDef::TypeAlias { target, .. } => has_bytes(target),
-    RustTypeDef::Struct { fields, .. } => fields.iter().any(|field| has_bytes(&field.rust_type)),
-    RustTypeDef::Enum { variants, .. } => variants.iter().any(|variant| {
-      variant.inline_payload || variant.inner_type.as_deref().is_some_and(has_bytes)
-    }),
+    RustTypeDef::Struct { fields, .. } => {
+      buffers_group_map(fields) || fields.iter().any(|field| has_bytes(&field.rust_type))
+    }
+    RustTypeDef::Enum {
+      variants,
+      preserve_wire,
+      ..
+    } => {
+      *preserve_wire
+        || variants.iter().any(|variant| {
+          variant.inline_payload || variant.inner_type.as_deref().is_some_and(has_bytes)
+        })
+    }
   }
 }
 

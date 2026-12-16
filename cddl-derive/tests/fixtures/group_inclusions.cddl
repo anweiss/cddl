@@ -22,3 +22,6 @@ override-nested = { (a: int, (x: bstr // y: int) // z: bool) }
 numeric-choice = { ? 1 => int, ? (5 => bstr // 6 => bstr) }
 mixed-keys = { ? "5": tstr, ? (5 => bstr // -1 => bstr) }
 optional-numeric-pair = { ? (5 => bstr, 6 => bstr) }
+numeric-only = { (1 => int // 2 => int) }
+numeric-only-alias = numeric-only
+numeric-or-text = numeric-only-alias / tstr

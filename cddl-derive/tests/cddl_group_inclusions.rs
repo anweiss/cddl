@@ -33,6 +33,25 @@ fn numeric_group_maps_reject_lossy_json_decoding() {
 }
 
 #[test]
+fn outer_choice_preserves_numeric_group_maps_through_aliases() {
+  for wire in [&[0xa1, 1, 7][..], &[0xa1, 2, 7]] {
+    let item: NumericOrText = ciborium::from_reader(wire).unwrap();
+    assert!(matches!(item, NumericOrText::NumericOnlyAlias(_)));
+    let mut encoded = Vec::new();
+    ciborium::into_writer(&item, &mut encoded).unwrap();
+    assert_eq!(
+      ciborium::from_reader::<ciborium::Value, _>(encoded.as_slice()).unwrap(),
+      ciborium::from_reader::<ciborium::Value, _>(wire).unwrap()
+    );
+  }
+  assert!(serde_json::from_value::<NumericOrText>(json!({"1": 7})).is_err());
+  assert!(matches!(
+    serde_json::from_value::<NumericOrText>(json!("text")).unwrap(),
+    NumericOrText::Tstr(value) if value == "text"
+  ));
+}
+
+#[test]
 fn text_and_integer_keys_with_the_same_spelling_route_separately() {
   for wire in [
     &[0xa2, 0x61, b'5', 0x61, b'x', 5, 0x40][..],
