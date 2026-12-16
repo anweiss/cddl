@@ -131,6 +131,13 @@ active markers/work. A bound operand goes through the unwrap resolver even
 when it is a single named type, so tag unwrapping validates the payload rather
 than the enclosing tag. Actual tagged-payload children inherit numeric work
 while resetting ordinary recursion/negative scopes at a distinct payload location.
+Unwrap depth counts active unwrapping at the current map location. A map also
+limits unwrap visits across all attempts at that location; rolling back an
+optional group or replaying a choice does not refund those visits. An optional
+attempt cut short by an unwrap limit can be omitted if the remaining members
+cover the map. If no alternative can establish a result, `MapUnwrapLimit`
+reports the incomplete search separately from a schema mismatch. A limited
+controller search cannot prove `.ne`.
 
 Map key type choices match each key independently: `{ * (int / tstr) => any }`
 accepts mixed integer and text keys in CBOR. Named choices and constraints on

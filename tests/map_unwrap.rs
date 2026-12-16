@@ -71,6 +71,37 @@ fn map_equality_counts_unwrapped_members() {
 }
 
 #[test]
+fn map_inequality_inverts_the_complete_controller_match() {
+  let schema = "r = { a: int } .ne { ~excluded }\nexcluded = { a: 1 }";
+  check(schema, r#"{"a":1}"#, false);
+  check(schema, r#"{"a":2}"#, true);
+}
+
+#[test]
+fn map_inequality_requires_a_complete_controller_search() {
+  let rules = "box<T> = [~T]\nm<T> = m<[T]> / [T]";
+  let schema = format!("r = {{ items: any }} .ne {{ items: box<m<int>> }}\n{rules}");
+  check(&schema, r#"{"items":[1]}"#, false);
+  check_limit(&schema, r#"{"items":[true]}"#, "validation incomplete");
+  let fallback =
+    format!("r = ({{ items: any }} .ne {{ items: box<m<int>> }}) / {{ items: [bool] }}\n{rules}");
+  check(&fallback, r#"{"items":[true]}"#, true);
+}
+
+#[test]
+fn nested_unwraps_supply_map_alternatives() {
+  for root in [
+    "r = { ~m }\nm = { a: int } / ~n",
+    "r = { ~m<n> }\nm<T> = { a: int } / ~T",
+  ] {
+    let schema = format!("{root}\nn = #6.100({{ c: int }})");
+    check(&schema, r#"{"a":1}"#, true);
+    check(&schema, r#"{"c":1}"#, true);
+    check(&schema, r#"{"c":"not an integer"}"#, false);
+  }
+}
+
+#[test]
 fn open_and_alternative_unwrapped_maps_reuse_group_matching() {
   check(
     "r = { ~m }\nm = { a: tstr, * tstr => any }",
@@ -207,6 +238,36 @@ fn partially_expanded_optional_unwrap_can_be_omitted() {
 }
 
 #[test]
+fn optional_group_can_omit_an_incomplete_unwrap() {
+  let rules = "m<T> = { ~m<[T]> }";
+  for root in [
+    "r = { ? ~m<int>, b: bool }",
+    "r = { ? (~m<int>, a: int), b: bool }",
+  ] {
+    let schema = format!("{root}\n{rules}");
+    check(&schema, r#"{"b":true}"#, true);
+    check_limit(&schema, r#"{"b":true,"a":1}"#, "map unwrap");
+  }
+}
+
+#[test]
+fn nested_maps_have_independent_unwrap_depth() {
+  std::thread::Builder::new()
+    .stack_size(8 * 1024 * 1024)
+    .spawn(|| {
+      let schema = "node = { ~payload }\npayload = { id: int, ? child: node }";
+      let mut node = serde_json::json!({"id": 0});
+      for i in 1..34 {
+        node = serde_json::json!({"id": i, "child": node});
+      }
+      check(schema, &node.to_string(), true);
+    })
+    .unwrap()
+    .join()
+    .unwrap();
+}
+
+#[test]
 fn unwrap_retries_choices_with_required_siblings() {
   check(
     "r = { ~m, b: tstr }\nm = { (b: tstr // a: tstr) }",
@@ -301,6 +362,9 @@ fn generic_unwrap_keeps_prelude_tag_payloads() {
     check(&sequence, "[1,true]", true);
     check(&sequence, "[false,true]", false);
   }
+  let schema = "r = box<tdate>\nbox<T> = [~T, bool]\ntdate /= [int]";
+  check(schema, "[1,true]", true);
+  check(schema, r#"["plain payload",true]"#, true);
 }
 
 #[test]
@@ -368,6 +432,30 @@ fn unwrap_reports_limited_search_only_when_no_alternative_matches() {
   let data = serde_json::Value::Object(entries).to_string();
   let limited = "r = { ~m }\nm = { tstr => uint, ? ~m }";
   check_limit(limited, &data, "map unwrap recursion limit exceeded");
+  let mut cbor = Vec::new();
+  ciborium::into_writer(
+    &serde_json::from_str::<serde_json::Value>(&data).unwrap(),
+    &mut cbor,
+  )
+  .unwrap();
+  assert!(matches!(
+    cddl::validate_json_from_str(
+      limited,
+      &data,
+      #[cfg(feature = "additional-controls")]
+      None
+    ),
+    Err(cddl::validator::json::Error::MapUnwrapLimit { .. })
+  ));
+  assert!(matches!(
+    cddl::validate_cbor_from_slice(
+      limited,
+      &cbor,
+      #[cfg(feature = "additional-controls")]
+      None
+    ),
+    Err(cddl::validator::cbor::Error::MapUnwrapLimit { .. })
+  ));
   let fallback = "r = { ~m // + tstr => uint }\nm = { tstr => uint, ? ~m }";
   check(fallback, &data, true);
 

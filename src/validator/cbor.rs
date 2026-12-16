@@ -16,7 +16,7 @@ use std::{
   fmt::{self, Write},
   sync::{
     atomic::{AtomicUsize, Ordering},
-    Arc, Mutex, OnceLock,
+    Arc, Mutex,
   },
 };
 
@@ -35,7 +35,6 @@ const MAX_MAP_UNWRAP_REPLAYS: usize = 4096;
 
 struct MapUnwrapBudget<'a> {
   remaining: AtomicUsize,
-  limit: OnceLock<&'static str>,
   work: MapUnwrapWork<'a>,
 }
 
@@ -43,7 +42,6 @@ impl Default for MapUnwrapBudget<'_> {
   fn default() -> Self {
     Self {
       remaining: AtomicUsize::new(MAX_MAP_UNWRAP_REPLAYS),
-      limit: OnceLock::new(),
       work: MapUnwrapWork::default(),
     }
   }
@@ -98,12 +96,22 @@ pub enum Error<T: std::fmt::Debug> {
   Base16Decoding(base16::DecodeError),
   /// Base64 decoding error
   Base64Decoding(data_encoding::DecodeError),
+  /// No complete match was found before an unwrap limit was reached.
+  MapUnwrapLimit {
+    /// Limit that prevented completion.
+    reason: &'static str,
+    /// Diagnostics from attempted matches.
+    errors: Vec<ValidationError>,
+  },
 }
 
 impl<T: std::fmt::Debug> fmt::Display for Error<T> {
   fn fmt(&self, f: &mut fmt::Formatter) -> fmt::Result {
     match self {
-      Error::Validation(errors) => {
+      Error::Validation(errors) | Error::MapUnwrapLimit { errors, .. } => {
+        if let Error::MapUnwrapLimit { reason, .. } = self {
+          writeln!(f, "CBOR validation incomplete: {reason}")?;
+        }
         let mut error_str = String::new();
         for e in errors.iter() {
           let _ = writeln!(error_str, "{}", e);
@@ -958,6 +966,30 @@ impl<'a> CBORValidator<'a> {
         "target for .eq operator must be a string, numerical, array or map data type, got {}",
         target
       )),
+    }
+    Ok(())
+  }
+
+  fn validate_map_inequality<T: std::fmt::Debug + 'static>(
+    &mut self,
+    controller: &Type2<'a>,
+  ) -> visitor::Result<Error<T>>
+  where
+    cbor::Error<T>: From<cbor::Error<std::io::Error>>,
+  {
+    let mut candidate = self.clone();
+    candidate.errors.clear();
+    candidate.state.ctrl = Some(ControlOperator::EQ);
+    candidate.state.is_ctrl_map_equality = true;
+    candidate.visit_type2(controller)?;
+    if candidate.errors.is_empty() {
+      self.add_error("map must not match the .ne controller".into());
+    } else if let Some(reason) = candidate
+      .errors
+      .iter()
+      .find_map(|e| map_unwrap_limit_reason(&e.reason))
+    {
+      self.add_error(reason.into());
     }
     Ok(())
   }
@@ -2266,6 +2298,7 @@ impl<'a> CBORValidator<'a> {
     let mut matched = 0;
     while max.is_none_or(|max| matched < max) {
       let checkpoint = self.clone();
+      let prior_block = self.unwrap_block();
       // Repetition applies to the group as a whole, not its individual keys.
       self.state.occurrence = None;
       let result = visit(self);
@@ -2276,6 +2309,8 @@ impl<'a> CBORValidator<'a> {
         *self = checkpoint;
         if matched < min {
           self.extend_unique_errors(errors);
+        } else {
+          self.omit_optional_unwrap_attempt(prior_block);
         }
         return Ok(());
       }
@@ -2320,7 +2355,7 @@ impl<'a> CBORValidator<'a> {
     }
     let Some(group) = target.group.as_deref() else {
       if let Some(reason) = target.limit {
-        self.record_unwrap_diagnostic(reason, true);
+        self.record_unwrap_diagnostic(reason, min != 0);
       }
       return Ok(());
     };
@@ -2331,16 +2366,18 @@ impl<'a> CBORValidator<'a> {
       }
       return Ok(());
     }
-    if self
-      .state
-      .visited_rules
-      .iter()
-      .filter(|rule| rule.starts_with(MAP_UNWRAP_MARKER))
-      .take(MAX_MAP_UNWRAP_DEPTH)
-      .count()
-      == MAX_MAP_UNWRAP_DEPTH
-    {
-      self.record_unwrap_diagnostic(MAP_UNWRAP_DEPTH_ERROR, true);
+    if MapUnwrap::at_depth_limit(&self.state) {
+      self.record_unwrap_diagnostic(MAP_UNWRAP_DEPTH_ERROR, min != 0);
+      return Ok(());
+    }
+    if self.map_unwrap_choices.as_ref().is_some_and(|search| {
+      !search
+        .lock()
+        .expect("map unwrap choices lock")
+        .unwrap_diagnostics
+        .charge_visit()
+    }) {
+      self.record_unwrap_diagnostic(MAP_UNWRAP_TRAVERSAL_ERROR, min != 0);
       return Ok(());
     }
     if let Some(reason) = target.limit {
@@ -2362,6 +2399,26 @@ impl<'a> CBORValidator<'a> {
     }
     if blocking {
       self.add_error(reason.into());
+    }
+  }
+
+  fn unwrap_block(&self) -> Option<&'static str> {
+    self
+      .map_unwrap_choices
+      .as_ref()?
+      .lock()
+      .expect("map unwrap choices lock")
+      .unwrap_diagnostics
+      .blocked
+  }
+
+  fn omit_optional_unwrap_attempt(&self, prior_block: Option<&'static str>) {
+    if let Some(search) = &self.map_unwrap_choices {
+      search
+        .lock()
+        .expect("map unwrap choices lock")
+        .unwrap_diagnostics
+        .omit_optional_attempt(prior_block);
     }
   }
 
@@ -2399,9 +2456,11 @@ impl<'a> CBORValidator<'a> {
         && matches!(self.cbor, Value::Map(_))
       {
         let checkpoint = self.clone();
+        let prior_block = self.unwrap_block();
         walk_group_entry(self, entry)?;
         if self.errors.len() > checkpoint.errors.len() {
           *self = checkpoint;
+          self.omit_optional_unwrap_attempt(prior_block);
         } else {
           self.state.occurrence = checkpoint.state.occurrence;
         }
@@ -2665,18 +2724,12 @@ impl<'a> CBORValidator<'a> {
             )
             .map_err(|reason| Error::from_validator(self, reason.into()))?
             {
-              let limit = target.limit;
+              ctx.unwrap_limit = ctx.unwrap_limit.or(target.limit);
               let Some((group, scope)) = target.enter_sequence(&mut self.state, cursor) else {
-                if let Some(reason) = limit {
-                  let _ = self.map_unwrap_budget.limit.set(reason);
-                }
                 return Ok(None);
               };
               let result = self.seq_match_group(group, elems, cursor, ctx);
               scope.restore(&mut self.state);
-              if let Some(reason) = limit.filter(|_| matches!(result, Ok(None))) {
-                let _ = self.map_unwrap_budget.limit.set(reason);
-              }
               return result;
             }
           } else if let Some(rule) = unwrap_sequence_rule(self.state.cddl, ident) {
@@ -2970,7 +3023,10 @@ impl<'a> CBORValidator<'a> {
       );
     }
     let checkpoint = self.clone();
-    let search = Arc::new(Mutex::new(MapUnwrapChoices::default()));
+    let search = Arc::new(Mutex::new(MapUnwrapChoices {
+      unwrap_diagnostics: MapUnwrapDiagnostics::for_map(keys.len()),
+      ..MapUnwrapChoices::default()
+    }));
     // Keep retrying unwrap arms until the entire enclosing group, including
     // its siblings and map coverage, agrees on the pair assignments.
     let mut failures = Vec::new();
@@ -3016,10 +3072,9 @@ impl<'a> CBORValidator<'a> {
         })
         .is_err()
       {
-        return Err(Error::from_validator(
-          self,
-          "map unwrap choice replay limit exceeded".into(),
-        ));
+        self.errors = failures;
+        self.add_error("map unwrap choice replay limit exceeded".into());
+        return Ok(false);
       }
       *self = checkpoint.clone();
     }
@@ -3085,8 +3140,15 @@ where
     }
 
     if !self.errors.is_empty() {
-      if let Some(reason) = self.map_unwrap_budget.limit.get() {
-        self.add_error((*reason).into());
+      let limit = self
+        .errors
+        .iter()
+        .find_map(|e| map_unwrap_limit_reason(&e.reason));
+      if let Some(reason) = limit {
+        return Err(Error::MapUnwrapLimit {
+          reason,
+          errors: self.errors.clone(),
+        });
       }
       return Err(Error::Validation(self.errors.clone()));
     }
@@ -3492,12 +3554,7 @@ where
           }
           Type2::Map { .. } => {
             if let Value::Map(_) = &self.cbor {
-              self.state.ctrl = Some(ctrl);
-              self.state.is_ctrl_map_equality = true;
-              self.visit_type2(controller)?;
-              self.state.ctrl = None;
-              self.state.is_ctrl_map_equality = false;
-              return Ok(());
+              return self.validate_map_inequality::<T>(controller);
             }
           }
           _ => self.add_error(format!(
@@ -4593,7 +4650,11 @@ where
 
           let elems = a.clone();
           let mut ctx = ArraySeqCtx::default();
-          match self.seq_match_group::<T>(group, &elems, 0, &mut ctx)? {
+          let matched = self.seq_match_group::<T>(group, &elems, 0, &mut ctx)?;
+          if let Some(reason) = ctx.unwrap_limit.filter(|_| matched != Some(elems.len())) {
+            self.add_error(reason.into());
+          }
+          match matched {
             Some(end) if end == elems.len() => (),
             Some(end) => {
               self.add_error(format!(

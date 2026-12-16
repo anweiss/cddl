@@ -16,7 +16,7 @@ use std::{
   fmt::{self, Write},
   sync::{
     atomic::{AtomicUsize, Ordering},
-    Arc, Mutex, OnceLock,
+    Arc, Mutex,
   },
 };
 
@@ -112,17 +112,26 @@ pub enum Error {
     /// Maximum simultaneously active named-rule calls during map validation.
     limit: usize,
   },
+  /// No complete match was found before an unwrap limit was reached.
+  MapUnwrapLimit {
+    /// Limit that prevented completion.
+    reason: &'static str,
+    /// Diagnostics from attempted matches.
+    errors: Vec<ValidationError>,
+  },
 }
 
 impl fmt::Display for Error {
   fn fmt(&self, f: &mut fmt::Formatter) -> fmt::Result {
     match self {
-      Error::Validation(errors) => {
-        let mut error_str = String::new();
-        for e in errors.iter() {
-          let _ = writeln!(error_str, "{}", e);
+      Error::Validation(errors) | Error::MapUnwrapLimit { errors, .. } => {
+        if let Error::MapUnwrapLimit { reason, .. } = self {
+          writeln!(f, "JSON validation incomplete: {reason}")?;
         }
-        write!(f, "{}", error_str)
+        for error in errors {
+          writeln!(f, "{error}")?;
+        }
+        Ok(())
       }
       Error::JSONParsing(error) => write!(f, "error parsing JSON: {}", error),
       Error::CDDLParsing(error) => write!(f, "error parsing CDDL: {}", error),
@@ -454,7 +463,6 @@ impl MapRuleDepth {
 struct MapReplayBudget<'a> {
   limit: usize,
   remaining: AtomicUsize,
-  unwrap_limit: OnceLock<&'static str>,
   unwrap_work: MapUnwrapWork<'a>,
   #[cfg(test)]
   generic_input_copies: AtomicUsize,
@@ -465,7 +473,6 @@ impl MapReplayBudget<'_> {
     Self {
       limit,
       remaining: AtomicUsize::new(limit),
-      unwrap_limit: OnceLock::new(),
       unwrap_work: MapUnwrapWork::default(),
       #[cfg(test)]
       generic_input_copies: AtomicUsize::new(0),
@@ -1597,7 +1604,10 @@ impl<'a> JSONValidator<'a> {
   }
 
   fn visit_closed_map(&mut self, group: &Group<'a>, keys: &[String]) -> visitor::Result<Error> {
-    let search = Arc::new(Mutex::new(MapChoiceSearch::default()));
+    let search = Arc::new(Mutex::new(MapChoiceSearch {
+      unwrap_diagnostics: MapUnwrapDiagnostics::for_map(keys.len()),
+      ..MapChoiceSearch::default()
+    }));
     let previous_search = self.map_choice_search.replace(search.clone());
     let previous_deferred = std::mem::take(&mut self.deferred_map_errors);
     let result = self.visit_map_candidates(group, keys, &search);
@@ -1738,11 +1748,13 @@ impl<'a> JSONValidator<'a> {
     // Key lookup can reassign earlier claims, so skipping a failed member
     // must restore the whole checkpoint, not just release its selected key.
     let checkpoint = self.map_checkpoint();
+    let prior_block = self.unwrap_block();
     let result = walk_group_entry(self, entry);
     if result.is_err() {
       self.restore_map_checkpoint(checkpoint);
     } else if self.errors.len() > checkpoint.errors.len() {
       self.rollback_optional_map_checkpoint(checkpoint);
+      self.omit_optional_unwrap_attempt(prior_block);
     }
     self.state.occurrence = None;
     result
@@ -1834,7 +1846,7 @@ impl<'a> JSONValidator<'a> {
     }
     let Some(group) = target.group.as_deref() else {
       if let Some(reason) = target.limit {
-        self.record_unwrap_diagnostic(reason, true);
+        self.record_unwrap_diagnostic(reason, min != 0);
       }
       return Ok(());
     };
@@ -1845,16 +1857,18 @@ impl<'a> JSONValidator<'a> {
       }
       return Ok(());
     }
-    if self
-      .state
-      .visited_rules
-      .iter()
-      .filter(|rule| rule.starts_with(MAP_UNWRAP_MARKER))
-      .take(MAX_MAP_UNWRAP_DEPTH)
-      .count()
-      == MAX_MAP_UNWRAP_DEPTH
-    {
-      self.record_unwrap_diagnostic(MAP_UNWRAP_DEPTH_ERROR, true);
+    if MapUnwrap::at_depth_limit(&self.state) {
+      self.record_unwrap_diagnostic(MAP_UNWRAP_DEPTH_ERROR, min != 0);
+      return Ok(());
+    }
+    if self.map_choice_search.as_ref().is_some_and(|search| {
+      !search
+        .lock()
+        .expect("map choice search lock")
+        .unwrap_diagnostics
+        .charge_visit()
+    }) {
+      self.record_unwrap_diagnostic(MAP_UNWRAP_TRAVERSAL_ERROR, min != 0);
       return Ok(());
     }
     if let Some(reason) = target.limit {
@@ -1877,6 +1891,26 @@ impl<'a> JSONValidator<'a> {
     }
     if blocking {
       self.add_error(reason.into());
+    }
+  }
+
+  fn unwrap_block(&self) -> Option<&'static str> {
+    self
+      .map_choice_search
+      .as_ref()?
+      .lock()
+      .expect("map choice search lock")
+      .unwrap_diagnostics
+      .blocked
+  }
+
+  fn omit_optional_unwrap_attempt(&self, prior_block: Option<&'static str>) {
+    if let Some(search) = &self.map_choice_search {
+      search
+        .lock()
+        .expect("map choice search lock")
+        .unwrap_diagnostics
+        .omit_optional_attempt(prior_block);
     }
   }
 
@@ -1903,6 +1937,7 @@ impl<'a> JSONValidator<'a> {
     while max.is_none_or(|max| count < max) {
       let checkpoint = self.map_checkpoint();
       let consumed = self.claimed_map_key_count();
+      let prior_block = self.unwrap_block();
       self.state.occurrence = None;
       if let Err(error) = visit(self) {
         self.restore_map_checkpoint(group_checkpoint);
@@ -1912,6 +1947,7 @@ impl<'a> JSONValidator<'a> {
       if self.errors.len() > checkpoint.errors.len() {
         if count >= min {
           self.rollback_optional_map_checkpoint(checkpoint);
+          self.omit_optional_unwrap_attempt(prior_block);
         } else {
           let errors = self.errors.split_off(checkpoint.errors.len());
           self.rollback_optional_map_checkpoint(checkpoint);
@@ -2509,6 +2545,24 @@ impl<'a> JSONValidator<'a> {
     Ok(())
   }
 
+  fn validate_map_inequality(&mut self, controller: &Type2<'a>) -> Result {
+    let mut candidate = self.clone();
+    candidate.errors.clear();
+    candidate.state.ctrl = Some(ControlOperator::EQ);
+    candidate.state.is_ctrl_map_equality = true;
+    candidate.visit_type2(controller)?;
+    if candidate.errors.is_empty() {
+      self.add_error("map must not match the .ne controller".into());
+    } else if let Some(reason) = candidate
+      .errors
+      .iter()
+      .find_map(|e| map_unwrap_limit_reason(&e.reason))
+    {
+      self.add_error(reason.into());
+    }
+    Ok(())
+  }
+
   /// The value of an object key no member has claimed yet. A key held by a
   /// movable claim is released when the claims can move to other pairs.
   fn unclaimed_object_value(&mut self, key: &str) -> std::result::Result<Option<Value>, Error> {
@@ -2931,18 +2985,12 @@ impl<'a> JSONValidator<'a> {
             )
             .map_err(|reason| Error::from_validator(self, reason.into()))?
             {
-              let limit = target.limit;
+              ctx.unwrap_limit = ctx.unwrap_limit.or(target.limit);
               let Some((group, scope)) = target.enter_sequence(&mut self.state, cursor) else {
-                if let Some(reason) = limit {
-                  let _ = self.map_replay_budget.unwrap_limit.set(reason);
-                }
                 return Ok(None);
               };
               let result = self.seq_match_group(group, elems, cursor, ctx);
               scope.restore(&mut self.state);
-              if let Some(reason) = limit.filter(|_| matches!(result, Ok(None))) {
-                let _ = self.map_replay_budget.unwrap_limit.set(reason);
-              }
               return result;
             }
           } else if let Some(rule) = unwrap_sequence_rule(self.state.cddl, ident) {
@@ -3149,8 +3197,15 @@ impl<'a> Validator<'a, '_, Error> for JSONValidator<'a> {
     }
 
     if !self.errors.is_empty() {
-      if let Some(reason) = self.map_replay_budget.unwrap_limit.get() {
-        self.add_error((*reason).into());
+      let limit = self
+        .errors
+        .iter()
+        .find_map(|e| map_unwrap_limit_reason(&e.reason));
+      if let Some(reason) = limit {
+        return Err(Error::MapUnwrapLimit {
+          reason,
+          errors: self.errors.clone(),
+        });
       }
       return Err(Error::Validation(self.errors.clone()));
     }
@@ -3531,12 +3586,7 @@ impl<'a> Visitor<'a, '_, Error> for JSONValidator<'a> {
         }
         Type2::Map { .. } => {
           if let Value::Object(_) = self.json.as_ref() {
-            self.state.ctrl = Some(ctrl);
-            self.state.is_ctrl_map_equality = true;
-            self.visit_type2(controller)?;
-            self.state.ctrl = None;
-            self.state.is_ctrl_map_equality = false;
-            return Ok(());
+            return self.validate_map_inequality(controller);
           }
         }
         _ => self.add_error(format!(
@@ -4319,7 +4369,11 @@ impl<'a> Visitor<'a, '_, Error> for JSONValidator<'a> {
 
           let elems = a.clone();
           let mut ctx = ArraySeqCtx::default();
-          match self.seq_match_group(group, &elems, 0, &mut ctx)? {
+          let matched = self.seq_match_group(group, &elems, 0, &mut ctx)?;
+          if let Some(reason) = ctx.unwrap_limit.filter(|_| matched != Some(elems.len())) {
+            self.add_error(reason.into());
+          }
+          match matched {
             Some(end) if end == elems.len() => (),
             Some(end) => {
               self.add_error(format!(
