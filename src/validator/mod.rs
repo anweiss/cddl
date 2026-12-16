@@ -682,45 +682,39 @@ pub fn text_value_from_type2<'a>(cddl: &'a CDDL, t2: &'a Type2<'a>) -> Option<&'
 
 /// Unwrap array, map or tag type rule from ident
 pub fn unwrap_rule_from_ident<'a>(cddl: &'a CDDL, ident: &Identifier) -> Option<&'a Rule<'a>> {
-  cddl.rules.iter().find_map(|r| match r {
-    Rule::Type {
-      rule:
-        TypeRule {
-          name,
-          is_type_choice_alternate,
-          value: Type { type_choices, .. },
-          ..
-        },
-      ..
-    } if name == ident && !is_type_choice_alternate => {
-      let match_fn = |tc: &TypeChoice| {
-        matches!(
-          tc.type1.type2,
-          Type2::Map { .. } | Type2::Array { .. } | Type2::TaggedData { .. }
-        )
-      };
-
-      if type_choices.iter().any(match_fn) {
-        Some(r)
-      } else if let Some(ident) = type_choices.iter().find_map(|tc| {
-        if let Type2::Typename {
-          ident,
-          generic_args: None,
-          ..
-        } = &tc.type1.type2
-        {
-          Some(ident)
-        } else {
-          None
-        }
-      }) {
-        unwrap_rule_from_ident(cddl, ident)
+  let mut name = ident.clone();
+  let mut visited = HashSet::new();
+  while visited.insert(qualified_ident_key(&name)) {
+    let rule = rule_from_ident(cddl, &name)?;
+    let Rule::Type {
+      rule: definition, ..
+    } = rule
+    else {
+      return None;
+    };
+    let choices = &definition.value.type_choices;
+    if choices.iter().any(|choice| {
+      matches!(
+        choice.type1.type2,
+        Type2::Map { .. } | Type2::Array { .. } | Type2::TaggedData { .. }
+      )
+    }) {
+      return Some(rule);
+    }
+    name = choices.iter().find_map(|choice| {
+      if let Type2::Typename {
+        ident,
+        generic_args: None,
+        ..
+      } = &choice.type1.type2
+      {
+        Some(ident.clone())
       } else {
         None
       }
-    }
-    _ => None,
-  })
+    })?;
+  }
+  None
 }
 
 #[cfg(any(feature = "json", feature = "cbor"))]
@@ -757,6 +751,7 @@ fn map_unwrap_limit_reason(reason: &str) -> Option<&'static str> {
     "map unwrap generic alias depth limit exceeded",
     "map unwrap alias expansion limit exceeded",
     "map unwrap generic substitution limit exceeded",
+    "cannot unwrap a map arm with an outer control operator",
   ]
   .iter()
   .copied()
@@ -1116,7 +1111,7 @@ struct MapUnwrap<'a> {
 
 #[cfg(any(feature = "json", feature = "cbor"))]
 struct MapUnwrapExpansion<'a> {
-  pending: Vec<(Cow<'a, Type1<'a>>, usize, usize)>,
+  pending: Vec<(Option<Cow<'a, Type1<'a>>>, usize, usize)>,
   visited: HashMap<(String, usize), usize>,
   remaining: usize,
   limited: Option<&'static str>,
@@ -1222,7 +1217,23 @@ impl<'a> MapUnwrap<'a> {
     let mut values = Vec::new();
     expansion.push_definition(cddl, name, args, 0, 0)?;
     while let Some((choice, depth, inner_unwraps)) = expansion.pending.pop() {
+      // A later sequence arm cannot outrank one we could not resolve.
+      if mode == MapUnwrapMode::Sequence && expansion.limited.is_some() {
+        break;
+      }
+      let Some(choice) = choice else {
+        expansion.limited = Some("map unwrap generic substitution limit exceeded");
+        continue;
+      };
       if choice.operator.is_some() {
+        if mode == MapUnwrapMode::Map
+          && matches!(
+            choice.type2,
+            Type2::Map { .. } | Type2::Typename { .. } | Type2::ParenthesizedType { .. }
+          )
+        {
+          expansion.limited = Some("cannot unwrap a map arm with an outer control operator");
+        }
         continue;
       }
       match &choice.type2 {
@@ -1249,7 +1260,7 @@ impl<'a> MapUnwrap<'a> {
             t.type_choices
               .iter()
               .rev()
-              .map(|tc| (Cow::Owned(tc.type1.clone()), depth, inner_unwraps - 1)),
+              .map(|tc| (Some(Cow::Owned(tc.type1.clone())), depth, inner_unwraps - 1)),
           );
         }
         _ => expansion.collect(choice, depth, inner_unwraps, mode, &mut groups, &mut values),
@@ -1344,21 +1355,21 @@ impl<'a> MapUnwrapExpansion<'a> {
         args
           .iter()
           .cloned()
-          .map(|arg| (Cow::Owned(arg), depth, inner_unwraps)),
+          .map(|arg| (Some(Cow::Owned(arg)), depth, inner_unwraps)),
       );
       return Ok(());
     }
     if args.is_empty() && name.socket.is_none() && rule_from_ident(cddl, name).is_none() {
       if let Some(type2) = crate::ast::tag_from_token(&lookup_ident(name.ident)) {
         self.pending.push((
-          Cow::Owned(Type1 {
+          Some(Cow::Owned(Type1 {
             type2,
             operator: None,
             #[cfg(feature = "ast-span")]
             span: name.span,
             #[cfg(feature = "ast-comments")]
             comments_after_type: None,
-          }),
+          })),
           depth,
           inner_unwraps,
         ));
@@ -1380,19 +1391,17 @@ impl<'a> MapUnwrapExpansion<'a> {
         .zip(args.iter().cloned())
         .collect::<HashMap<_, _>>();
       for choice in ty.value.type_choices.iter().rev() {
-        if bindings.is_empty() {
-          self
-            .pending
-            .push((Cow::Borrowed(&choice.type1), depth, inner_unwraps));
+        let choice = if bindings.is_empty() {
+          Some(Cow::Borrowed(&choice.type1))
         } else if numeric_substitution_fits(&choice.type1, &bindings) {
-          self.pending.push((
-            Cow::Owned(substitute_generic_params(&choice.type1, &bindings)),
-            depth,
-            inner_unwraps,
-          ));
+          Some(Cow::Owned(substitute_generic_params(
+            &choice.type1,
+            &bindings,
+          )))
         } else {
-          self.limited = Some("map unwrap generic substitution limit exceeded");
-        }
+          None
+        };
+        self.pending.push((choice, depth, inner_unwraps));
       }
     }
     Ok(())
@@ -1441,7 +1450,7 @@ impl<'a> MapUnwrapExpansion<'a> {
           pt.type_choices
             .iter()
             .rev()
-            .map(|tc| (Cow::Borrowed(&tc.type1), depth, inner_unwraps)),
+            .map(|tc| (Some(Cow::Borrowed(&tc.type1)), depth, inner_unwraps)),
         ),
         _ => (),
       },
@@ -1451,7 +1460,7 @@ impl<'a> MapUnwrapExpansion<'a> {
           pt.type_choices
             .into_iter()
             .rev()
-            .map(|tc| (Cow::Owned(tc.type1), depth, inner_unwraps)),
+            .map(|tc| (Some(Cow::Owned(tc.type1)), depth, inner_unwraps)),
         ),
         _ => (),
       },

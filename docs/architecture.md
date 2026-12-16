@@ -126,6 +126,10 @@ entries before cloning their replacements.
 Alternate-only groups obtain their generic parameters from the available
 definitions. An unkeyed map unwrap contributes its group's entries to the
 enclosing map; that map accounts for both ordinary and unwrapped members.
+An outer control on a map operand (as opposed to a control on a member
+inside the map) cannot currently be projected onto an unwrapped group.
+If no other arm matches, validation reports that incomplete search; it
+does not treat the unsupported control as evidence for `.ne`.
 Same-value generic unwraps use guarded instantiation and preserve
 active markers/work. A bound operand goes through the unwrap resolver even
 when it is a single named type, so tag unwrapping validates the payload rather
@@ -137,7 +141,9 @@ optional group or replaying a choice does not refund those visits. An optional
 attempt cut short by an unwrap limit can be omitted if the remaining members
 cover the map. If no alternative can establish a result, `MapUnwrapLimit`
 reports the incomplete search separately from a schema mismatch. A limited
-controller search cannot prove `.ne`.
+controller search cannot prove `.ne`. A skipped array arm cannot be bypassed
+by a lower-priority arm; a retained prefix establishes a match only when the
+complete array validates.
 
 Map key type choices match each key independently: `{ * (int / tstr) => any }`
 accepts mixed integer and text keys in CBOR. Named choices and constraints on

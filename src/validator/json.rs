@@ -4584,7 +4584,14 @@ impl<'a> Visitor<'a, '_, Error> for JSONValidator<'a> {
         }
 
         if let Some(rule) = unwrap_rule_from_ident(self.state.cddl, ident) {
-          return self.visit_rule(rule);
+          let (marker, recursive) = self.rule_recursion_marker(ident);
+          if recursive {
+            return self.record_numeric_cycle(
+              &marker,
+              format!("Recursive unwrap reference detected: {}", ident),
+            );
+          }
+          return self.visit_named_rule_path(marker, |validator| validator.visit_rule(rule));
         }
 
         self.add_error(format!(

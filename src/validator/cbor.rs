@@ -1755,16 +1755,6 @@ impl<'a> CBORValidator<'a> {
     Ok(cv.errors)
   }
 
-  fn repeating_member_upper_bound(entry: &ValueMemberKeyEntry<'a>) -> Option<usize> {
-    entry.occur.as_ref().and_then(|occurrence| {
-      if let Occur::Exact { upper, .. } = occurrence.occur {
-        upper
-      } else {
-        None
-      }
-    })
-  }
-
   fn validate_member_candidate_values<T: std::fmt::Debug + 'static>(
     &mut self,
     entry: &ValueMemberKeyEntry<'a>,
@@ -1780,6 +1770,7 @@ impl<'a> CBORValidator<'a> {
         entry,
         candidates.indices,
         current_location,
+        (min, max),
       );
     }
     self.state.occurrence = None;
@@ -1854,11 +1845,12 @@ impl<'a> CBORValidator<'a> {
     entry: &ValueMemberKeyEntry<'a>,
     candidates: Vec<usize>,
     current_location: String,
+    (min, max): (usize, Option<usize>),
   ) -> visitor::Result<Error<T>>
   where
     cbor::Error<T>: From<cbor::Error<std::io::Error>>,
   {
-    let max_matches = Self::repeating_member_upper_bound(entry).unwrap_or(usize::MAX);
+    let max_matches = max.unwrap_or(usize::MAX);
     let mut match_count = 0;
 
     for entry_index in candidates {
@@ -1906,46 +1898,13 @@ impl<'a> CBORValidator<'a> {
       }
     }
 
-    self.validate_repeating_member_count(entry, match_count);
+    if match_count < min {
+      let key = entry.member_key.as_ref().map(ToString::to_string);
+      let key = key.as_deref().unwrap_or("member");
+      self.add_error(format!("expected at least {min} entries matching {key}"));
+    }
     self.state.occurrence = None;
     Ok(())
-  }
-
-  fn validate_repeating_member_count(&mut self, entry: &ValueMemberKeyEntry<'a>, count: usize) {
-    let Some(occurrence) = &entry.occur else {
-      return;
-    };
-    let member_key = entry
-      .member_key
-      .as_ref()
-      .map(ToString::to_string)
-      .unwrap_or_else(|| "member".to_string());
-
-    match occurrence.occur {
-      Occur::OneOrMore { .. } if count == 0 => self.add_error(format!(
-        "object must contain at least one entry matching {}",
-        member_key
-      )),
-      Occur::Exact {
-        lower: Some(lower),
-        upper,
-        ..
-      } if count < lower => match upper {
-        Some(upper) if lower == upper => self.add_error(format!(
-          "object must contain exactly {} entries matching {}",
-          lower, member_key
-        )),
-        Some(upper) => self.add_error(format!(
-          "object must contain between {} and {} entries matching {}",
-          lower, upper, member_key
-        )),
-        None => self.add_error(format!(
-          "object must contain at least {} entries matching {}",
-          lower, member_key
-        )),
-      },
-      _ => {}
-    }
   }
 
   /// Find the first unconsumed map entry for a primitive identifier used as a
@@ -5077,7 +5036,7 @@ where
         }
 
         if let Some(rule) = unwrap_rule_from_ident(self.state.cddl, ident) {
-          return self.visit_rule(rule);
+          return self.visit_named_rule_path(ident, |validator| validator.visit_rule(rule));
         }
 
         self.add_error(format!(
@@ -5822,7 +5781,12 @@ where
       // claims can still validate. Search that assignment transactionally
       // before retaining this error.
       if !value_valid && !self.probing_single_entry_assignment {
-        if let Some(claim_position) = entry_claim_position {
+        if let Some(claim_position) = entry_claim_position.filter(|_| {
+          !matches!(
+            entry.member_key,
+            Some(MemberKey::Type1 { is_cut: true, .. })
+          )
+        }) {
           let generic_context = self.current_generic_evaluation_context();
           if self.try_reassign_failed_single_entries::<T>(claim_position, entry, generic_context)? {
             self.errors.truncate(entry_error_count);

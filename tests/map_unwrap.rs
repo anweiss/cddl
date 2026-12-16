@@ -188,6 +188,11 @@ fn cbor_map_inequality_matches_individual_keys_and_claims_their_values() {
       false,
     ),
     (
+      "any => any, ({ a: int } .ne { a: 1 }) ^ => tstr",
+      vec![(key(3), text("ok")), (key(2), Value::Bool(false))],
+      false,
+    ),
+    (
       "+ ({ a: int } .ne { a: 1 }) => tstr",
       vec![(key(2), text("second")), (key(3), text("third"))],
       true,
@@ -207,6 +212,34 @@ fn cbor_map_inequality_matches_individual_keys_and_claims_their_values() {
 }
 
 #[test]
+fn cbor_map_control_keys_respect_inherited_repetition_bounds() {
+  use ciborium::value::Value;
+
+  let schema = "r = { 2*2 g }\ng = (({ x: int } .ne { x: 0 }) => tstr,)";
+  for count in 1..=3 {
+    let input = Value::Map(
+      (1..=count)
+        .map(|n| {
+          (
+            Value::Map(vec![(Value::Text("x".into()), Value::Integer(n.into()))]),
+            Value::Text("value".into()),
+          )
+        })
+        .collect(),
+    );
+    let mut bytes = Vec::new();
+    ciborium::into_writer(&input, &mut bytes).unwrap();
+    let result = cddl::validate_cbor_from_slice(
+      schema,
+      &bytes,
+      #[cfg(feature = "additional-controls")]
+      None,
+    );
+    assert_eq!(result.is_ok(), count == 2, "{count}: {result:?}");
+  }
+}
+
+#[test]
 fn map_inequality_cannot_invert_recursive_nonmembership() {
   for schema in ["root = a\na = {} .ne a", "root = a\na = {} .ne b\nb = a"] {
     check_limit(
@@ -218,8 +251,24 @@ fn map_inequality_cannot_invert_recursive_nonmembership() {
 }
 
 #[test]
+fn unresolved_controlled_map_unwrap_is_not_a_negative_match() {
+  check_limit(
+    "root = a\na = {} .ne { ~a }",
+    "{}",
+    "cannot unwrap a map arm with an outer control operator",
+  );
+  let schema = "r = { ~m, b: int }\nm = ({ a: int } .eq { a: 1 }) / { c: int }";
+  check(schema, r#"{"c":1,"b":2}"#, true);
+  check_limit(
+    schema,
+    r#"{"a":1,"b":2}"#,
+    "cannot unwrap a map arm with an outer control operator",
+  );
+}
+
+#[test]
 fn map_inequality_requires_a_complete_controller_search() {
-  let rules = "box<T> = [~T]\nm<T> = m<[T]> / [T]";
+  let rules = "box<T> = [~T]\nm<T> = [T] / m<[T]>";
   let schema = format!("r = {{ items: any }} .ne {{ items: box<m<int>> }}\n{rules}");
   check(&schema, r#"{"items":[1]}"#, false);
   check_limit(&schema, r#"{"items":[true]}"#, "validation incomplete");
@@ -496,6 +545,14 @@ fn partial_inline_unwrap_requires_complete_array_coverage() {
     &format!("{rules}\nbox<T> = [~T, true // uint, bool]"),
     "[1,false]",
     true,
+  );
+  let earlier_unknown = "r = box<(recursive<uint> / [uint])>
+recursive<T> = recursive<[T]>
+box<T> = [~T, bool]";
+  check_limit(
+    earlier_unknown,
+    "[1,true]",
+    "map unwrap generic alias depth limit exceeded",
   );
 }
 
