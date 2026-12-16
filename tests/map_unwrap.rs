@@ -466,6 +466,19 @@ right = { (\"c\" / \"d\") => bool }";
 }
 
 #[test]
+fn repeating_unwrapped_cbor_table_leaves_nonmatching_pairs_for_siblings() {
+  let schema = "r = { 2*2 ~m, * tstr => tstr }\nm = { tstr => int }";
+  for (pairs, valid) in [
+    (r#"{"a":"label","b":1,"c":2,"d":"label"}"#, true),
+    (r#"{"a":"label","b":1,"c":"label"}"#, false),
+    (r#"{"a":"label","b":1,"c":2,"d":3}"#, false),
+  ] {
+    let [_, cbor] = results(schema, pairs);
+    assert_eq!(cbor.is_ok(), valid, "{pairs}: {cbor:?}");
+  }
+}
+
+#[test]
 fn unwrap_resolves_named_type_extensions() {
   for schema in [
     "r = { ~m }\nm = { a: tstr }\nm /= {}",
@@ -737,9 +750,13 @@ fn bound_tag_unwrap_validates_the_payload() {
 
 #[test]
 fn inherited_group_guards_allow_recursion_after_consuming_map_members() {
-  let schema = "r = { g<int> }\ng<T> = (tstr => T, ? h)\nh = (g<int>,)";
-  check(schema, r#"{"a":1,"b":2,"c":3}"#, true);
-  check(schema, r#"{"a":1,"b":2,"c":false}"#, false);
+  for schema in [
+    "r = { g<int> }\ng<T> = (tstr => T, ? h)\nh = (g<int>,)",
+    "r = { g<int> }\ng<T> = (tstr => T, ? g<T>)",
+  ] {
+    check(schema, r#"{"a":1,"b":2,"c":3}"#, true);
+    check(schema, r#"{"a":1,"b":2,"c":false}"#, false);
+  }
 }
 
 #[test]

@@ -137,7 +137,7 @@ impl<T: std::fmt::Debug> fmt::Display for Error<T> {
       Error::Base64Decoding(error) => write!(f, "error decoding base64: {}", error),
       Error::RecursionLimit { limit } => write!(
         f,
-        "CBOR validation incomplete: map rule recursion exceeded its depth limit of {limit} active calls"
+        "CBOR validation incomplete: rule recursion exceeded its depth limit of {limit} active calls"
       ),
     }
   }
@@ -419,9 +419,18 @@ impl<'a> CBORValidator<'a> {
     ident: &Identifier<'a>,
     visit: impl FnOnce(&mut Self) -> visitor::Result<Error<T>>,
   ) -> visitor::Result<Error<T>> {
-    let rule = qualified_ident_key(ident);
+    self.visit_rule_instance_path(ident, qualified_ident_key(ident), false, visit)
+  }
+
+  fn visit_rule_instance_path<T: std::fmt::Debug + 'static>(
+    &mut self,
+    ident: &Identifier<'a>,
+    rule: String,
+    generic_group: bool,
+    visit: impl FnOnce(&mut Self) -> visitor::Result<Error<T>>,
+  ) -> visitor::Result<Error<T>> {
     let location = &self.state.data_location;
-    let scope = matches!(self.cbor, Value::Map(_))
+    let scope = (generic_group || matches!(self.cbor, Value::Map(_)))
       .then(|| format!("#map-rule\0{}\0{location}\0", location.len()));
     let marker = if let Some(scope) = &scope {
       format!("{scope}{rule}\0{}", self.claimed_map_entries.len())
@@ -2590,7 +2599,17 @@ impl<'a> CBORValidator<'a> {
       self.record_unwrap_diagnostic(reason, false);
     }
     let scope = MapUnwrap::enter(&mut self.state, marker);
-    let result = self.visit_map_group_with_occurrence(min, max, |v| v.visit_group(group));
+    let result = if let (Some(occur), Some(member)) = (
+      occurrence.filter(|_| max != Some(1)),
+      Self::single_repeatable_map_member(group),
+    ) {
+      let prior_occurrence = self.state.occurrence.take();
+      let result = self.visit_repeating_map_member(member, Some(occur));
+      self.state.occurrence = prior_occurrence;
+      result
+    } else {
+      self.visit_map_group_with_occurrence(min, max, |v| v.visit_group(group))
+    };
     scope.restore(&mut self.state);
     result
   }
@@ -2737,28 +2756,31 @@ impl<'a> CBORValidator<'a> {
     let Rule::Group { rule, .. } = rule_from_ident(self.state.cddl, &entry.name)? else {
       return None;
     };
-    let member = match &rule.entry {
+    match &rule.entry {
       GroupEntry::InlineGroup {
         occur: None, group, ..
-      } => {
-        let [choice] = group.group_choices.as_slice() else {
-          return None;
-        };
-        let [(entry, _)] = choice.group_entries.as_slice() else {
-          return None;
-        };
-        entry
-      }
-      member => member,
-    };
-    let GroupEntry::ValueMemberKey { ge, .. } = member else {
-      return None;
-    };
-    if ge.occur.is_some() || !matches!(ge.member_key, Some(MemberKey::Type1 { is_cut: false, .. }))
-    {
-      return None;
+      } => Self::single_repeatable_map_member(group),
+      member => Self::is_repeatable_map_member(member).then_some(member),
     }
-    Some(member)
+  }
+
+  fn single_repeatable_map_member<'g>(group: &'g Group<'a>) -> Option<&'g GroupEntry<'a>> {
+    let [choice] = group.group_choices.as_slice() else {
+      return None;
+    };
+    let [(entry, _)] = choice.group_entries.as_slice() else {
+      return None;
+    };
+    Self::is_repeatable_map_member(entry).then_some(entry)
+  }
+
+  fn is_repeatable_map_member(entry: &GroupEntry<'a>) -> bool {
+    match entry {
+      GroupEntry::ValueMemberKey { ge, .. } => {
+        ge.occur.is_none() && matches!(ge.member_key, Some(MemberKey::Type1 { is_cut: false, .. }))
+      }
+      _ => false,
+    }
   }
 
   fn visit_repeating_map_member<T: std::fmt::Debug + 'static>(
@@ -2787,44 +2809,41 @@ impl<'a> CBORValidator<'a> {
     cbor::Error<T>: From<cbor::Error<std::io::Error>>,
   {
     let resolved_args = self.resolve_generic_arguments(args)?;
-    if let Some(gr) = self
+    let args_key = compact_numeric_key(&self.numeric_context, format_args!("{resolved_args:?}"));
+    let instance = format!("{}<{args_key}>", qualified_ident_key(&entry.name));
+    let mut cv = self.new_with_recursion_state(self.cbor.clone());
+    if let Some(gr) = cv
       .state
       .generic_rules
       .iter_mut()
       .find(|gr| gr.name == entry.name.ident)
     {
-      gr.args.extend(resolved_args);
+      gr.args = resolved_args;
     } else if let Some(params) = generic_params_from_rule(rule) {
-      self.state.generic_rules.push(GenericRule {
+      cv.state.generic_rules.push(GenericRule {
         name: entry.name.ident,
         params,
         args: resolved_args,
       });
     }
 
-    let mut cv = self.new_with_recursion_state(self.cbor.clone());
     cv.state.data_location = self.state.data_location.clone();
     cv.map_unwrap_choices = self.map_unwrap_choices.clone();
     cv.state.eval_generic_rule = Some(entry.name.ident);
-    if let Some(rule) = cv
-      .state
-      .generic_rules
-      .iter_mut()
-      .find(|rule| rule.name == entry.name.ident)
-    {
-      let current_args_start = rule.args.len().saturating_sub(rule.params.len());
-      rule.args = rule.args[current_args_start..].to_vec();
-    }
     cv.state.is_multi_type_choice = self.state.is_multi_type_choice;
     cv.state.is_multi_group_choice = self.state.is_multi_group_choice;
     // Generic groups share the enclosing map's claims but commit atomically.
     cv.claimed_map_entries = self.claimed_map_entries.clone();
     cv.single_entry_claims = self.single_entry_claims.clone();
-    if let Some(member) = repeating_member {
-      cv.visit_repeating_map_member(member, entry.occur.as_ref())?;
-    } else {
-      cv.visit_rule(rule)?;
-    }
+    cv.visit_rule_instance_path(
+      &entry.name,
+      instance,
+      true,
+      |child| match repeating_member {
+        Some(member) => child.visit_repeating_map_member(member, entry.occur.as_ref()),
+        None => child.visit_rule(rule),
+      },
+    )?;
 
     if cv.errors.is_empty() {
       self.claimed_map_entries = std::mem::take(&mut cv.claimed_map_entries);
@@ -6075,16 +6094,11 @@ where
     if !matches!(self.cbor, Value::Map(_)) || !uses_map_group_repetition(&self.state, g, min, max) {
       return walk_inline_group_entry(self, occur, g);
     }
-    if let (Some(occurrence), [choice]) = (occur, g.group_choices.as_slice()) {
-      if let [(entry @ GroupEntry::ValueMemberKey { ge, .. }, _)] = choice.group_entries.as_slice()
-      {
-        if max != Some(1)
-          && ge.occur.is_none()
-          && matches!(&ge.member_key, Some(MemberKey::Type1 { is_cut: false, .. }))
-        {
-          return self.visit_repeating_map_member(entry, Some(occurrence));
-        }
-      }
+    if let (Some(occurrence), Some(member)) = (
+      occur.filter(|_| max != Some(1)),
+      Self::single_repeatable_map_member(g),
+    ) {
+      return self.visit_repeating_map_member(member, Some(occurrence));
     }
     self.visit_map_group_with_occurrence(min, max, |v| v.visit_group(g))
   }
@@ -7276,6 +7290,32 @@ mod tests {
         (!complete_alternative).then_some(&MAP_UNWRAP_DEPTH_ERROR)
       );
     }
+  }
+
+  #[test]
+  fn generic_group_calls_observe_the_active_map_rule_allowance() {
+    let cddl = crate::cddl_from_str("root = { g<int> }\ng<T> = (a: T,)", true).unwrap();
+    let Rule::Type { rule, .. } = &cddl.rules[0] else {
+      panic!("root type");
+    };
+    let validator = CBORValidator::new(
+      &cddl,
+      Value::Map(vec![(Value::Text("a".into()), Value::Integer(1.into()))]),
+      #[cfg(feature = "additional-controls")]
+      None,
+    );
+    let mut normal = validator.clone();
+    Visitor::<Error<std::io::Error>>::visit_type(&mut normal, &rule.value).unwrap();
+    assert!(normal.errors.is_empty());
+
+    let mut limited = validator;
+    limited.state.visited_rules.extend(
+      (0..MAX_ACTIVE_MAP_RULE_CALLS).map(|index| format!("#map-rule\0{0}\0\0rule{index}\0{0}", 0)),
+    );
+    assert!(matches!(
+      Visitor::<Error<std::io::Error>>::visit_type(&mut limited, &rule.value),
+      Err(Error::RecursionLimit { .. })
+    ));
   }
 
   #[test]

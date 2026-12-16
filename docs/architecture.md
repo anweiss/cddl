@@ -139,9 +139,11 @@ Unwrap depth counts active unwrapping at the current map location. A map also
 limits unwrap visits across all attempts at that location; rolling back an
 optional group or replaying a choice does not refund those visits. Each
 uncached expansion uses the shared validation allowance, even after eviction
-of a previously expanded operand. An optional
-attempt cut short by an unwrap limit can be omitted if the remaining members
-cover the map. If no alternative can establish a result, `MapUnwrapLimit`
+of a previously expanded operand. CBOR generic group calls share the named
+rule depth limit and distinguish resolved arguments and claimed-pair progress.
+Single-member non-cut unwraps validate repetitions in one member pass.
+An optional attempt cut short by an unwrap limit can be omitted if the
+remaining members cover the map. If no alternative can establish a result, `MapUnwrapLimit`
 reports the incomplete search separately from a schema mismatch. A limited
 controller search cannot prove `.ne`. A skipped array arm cannot be bypassed
 by a lower-priority arm; a retained prefix establishes a match only when the
