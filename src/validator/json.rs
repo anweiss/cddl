@@ -1259,7 +1259,7 @@ impl<'a> JSONValidator<'a> {
         .validated_keys
         .as_ref()
         .is_some_and(|keys| keys.contains(key));
-      if claimed || !self.object_key_matches_alternatives(key, alternatives)? {
+      if claimed || !self.match_unclaimed_choice_key(key, alternatives)? {
         continue;
       }
       let errors = self.object_value_errors(&entry.entry_type, key, value)?;
@@ -1343,7 +1343,7 @@ impl<'a> JSONValidator<'a> {
       return Ok(false);
     };
     for key in entries.keys() {
-      if validated.contains(key) && self.object_key_matches_alternatives(key, alternatives)? {
+      if validated.contains(key) && self.probe_choice_key(key, alternatives)?.0 {
         return Ok(true);
       }
     }
@@ -1480,7 +1480,7 @@ impl<'a> JSONValidator<'a> {
         break;
       }
       if let Some(alternatives) = key_alternatives {
-        if !self.object_key_matches_alternatives(&key, alternatives)? {
+        if !self.match_unclaimed_choice_key(&key, alternatives)? {
           continue;
         }
       }
@@ -2469,20 +2469,39 @@ impl<'a> JSONValidator<'a> {
     Ok(true)
   }
 
-  fn object_key_matches_alternatives(
-    &self,
+  fn match_unclaimed_choice_key(
+    &mut self,
     key: &str,
     alternatives: &[Type1<'a>],
   ) -> std::result::Result<bool, Error> {
+    let (matched, incomplete) = self.probe_choice_key(key, alternatives)?;
+    if let Some(error) = incomplete {
+      self.deferred_map_errors.push((key.to_owned(), error));
+    }
+    Ok(matched)
+  }
+
+  fn probe_choice_key(
+    &self,
+    key: &str,
+    alternatives: &[Type1<'a>],
+  ) -> std::result::Result<(bool, Option<ValidationError>), Error> {
+    let mut incomplete = None;
     for alternative in alternatives {
       let mut probe = self.new_with_recursion_state(Value::String(key.to_string()));
       probe.state.data_location = key_probe_location(&self.state.data_location, &key);
       probe.visit_type1(alternative)?;
       if probe.errors.is_empty() {
-        return Ok(true);
+        return Ok((true, None));
       }
+      incomplete = incomplete.or_else(|| {
+        probe
+          .errors
+          .into_iter()
+          .find(|error| map_unwrap_limit_reason(&error.reason).is_some())
+      });
     }
-    Ok(false)
+    Ok((false, incomplete))
   }
 
   fn object_value_errors(
@@ -3050,6 +3069,7 @@ impl<'a> JSONValidator<'a> {
               };
               let result = self.seq_match_group(group, elems, cursor, ctx);
               scope.restore(&mut self.state);
+              ctx.partial_unwrap_limit = ctx.partial_unwrap_limit.or(target.limit);
               if matches!(result, Ok(None)) {
                 ctx.unwrap_limit = ctx.unwrap_limit.or(target.limit);
               }
@@ -4435,7 +4455,7 @@ impl<'a> Visitor<'a, '_, Error> for JSONValidator<'a> {
           let elems = a.clone();
           let mut ctx = ArraySeqCtx::default();
           let matched = self.seq_match_group(group, &elems, 0, &mut ctx)?;
-          if let Some(reason) = ctx.unwrap_limit {
+          if let Some(reason) = ctx.coverage_limit(matched, elems.len()) {
             self.add_error(reason.into());
           }
           match matched {

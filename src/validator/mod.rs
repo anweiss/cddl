@@ -3761,6 +3761,8 @@ pub struct ArraySeqCtx<'a, E> {
   pub active_group_refs: Vec<(&'a str, usize)>,
   /// An unresolved higher-priority match, not an ordinary sequence mismatch.
   pub unwrap_limit: Option<&'static str>,
+  /// A retained arm matched only part of a limited expansion.
+  pub partial_unwrap_limit: Option<&'static str>,
 }
 
 impl<E> Default for ArraySeqCtx<'_, E> {
@@ -3769,11 +3771,22 @@ impl<E> Default for ArraySeqCtx<'_, E> {
       best_failure: None,
       active_group_refs: Vec::new(),
       unwrap_limit: None,
+      partial_unwrap_limit: None,
     }
   }
 }
 
 impl<E> ArraySeqCtx<'_, E> {
+  fn coverage_limit(&self, matched: Option<usize>, len: usize) -> Option<&'static str> {
+    self.unwrap_limit.or_else(|| {
+      if matched == Some(len) {
+        None
+      } else {
+        self.partial_unwrap_limit
+      }
+    })
+  }
+
   /// Record a leaf failure at the given element index, keeping only the
   /// farthest one
   pub fn note_failure(&mut self, idx: usize, errors: Vec<E>) {

@@ -90,6 +90,39 @@ fn map_inequality_inverts_the_complete_controller_match() {
 }
 
 #[test]
+fn map_group_tries_unwrap_after_an_uncovered_non_unwrap_arm() {
+  let schema = "r = { a: int // ~members }\nmembers = { a: int, b: bool }";
+  check(schema, r#"{"a":1}"#, true);
+  check(schema, r#"{"a":1,"b":true}"#, true);
+  check(schema, r#"{"a":1,"b":"wrong"}"#, false);
+}
+
+#[test]
+fn cbor_repeating_map_control_keys_honor_value_cuts() {
+  use ciborium::value::Value;
+
+  for control in [".eq { x: 1 }", ".ne { x: 0 }"] {
+    for (arrow, valid) in [("=>", true), ("^ =>", false)] {
+      let schema = format!("r = {{ + ({{ x: int }} {control}) {arrow} tstr, * any => any }}");
+      let key = |n: i32| Value::Map(vec![(Value::Text("x".into()), Value::Integer(n.into()))]);
+      let input = Value::Map(vec![
+        (key(1), Value::Text("match".into())),
+        (key(1), Value::Bool(false)),
+      ]);
+      let mut bytes = Vec::new();
+      ciborium::into_writer(&input, &mut bytes).unwrap();
+      let result = cddl::validate_cbor_from_slice(
+        &schema,
+        &bytes,
+        #[cfg(feature = "additional-controls")]
+        None,
+      );
+      assert_eq!(result.is_ok(), valid, "{schema}: {result:?}");
+    }
+  }
+}
+
+#[test]
 fn cbor_map_inequality_matches_individual_keys_and_claims_their_values() {
   use ciborium::value::Value;
 
@@ -445,6 +478,25 @@ fn bound_array_unwrap_resolves_named_generic_alternatives() {
     check(&schema, r#"["a",true]"#, true);
     check(&schema, "[false,true]", false);
   }
+}
+
+#[test]
+fn partial_inline_unwrap_requires_complete_array_coverage() {
+  let rules = "r = box<([uint] / recursive<uint>)>\nrecursive<T> = recursive<[T]>";
+  let schema = format!("{rules}\nbox<T> = [~T, bool]");
+  check(&schema, "[1,true]", true);
+  for input in ["[1,2]", "[1,true,false]"] {
+    check_limit(
+      &schema,
+      input,
+      "map unwrap generic alias depth limit exceeded",
+    );
+  }
+  check(
+    &format!("{rules}\nbox<T> = [~T, true // uint, bool]"),
+    "[1,false]",
+    true,
+  );
 }
 
 #[test]

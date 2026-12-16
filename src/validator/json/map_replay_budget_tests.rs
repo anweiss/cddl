@@ -60,6 +60,8 @@ fn map_unwrap_budget_survives_uncovered_pairs() {
     ("+ tstr => (bool / item<wrapped>)", true),
     ("+ (tstr / uint) => (bool / item<wrapped>)", true),
     ("+ (tstr / uint) => (bool / item<wrapped>), a: uint", false),
+    ("* (item<wrapped> / \"b\") => bool", true),
+    ("* (item<wrapped> / \"b\") => bool, a: uint", false),
   ] {
     let schema = format!(
       "root = {{ * tstr => any }} .ne {{ {controller} }}\nitem<T> = ~T\nwrapped = #6.100(uint)"

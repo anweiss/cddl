@@ -1437,9 +1437,14 @@ impl<'a> CBORValidator<'a> {
       if max.is_some_and(|max| count >= max) {
         break;
       }
-      if !Self::is_unconsumed_map_entry(index, &self.claimed_map_entries)
-        || !self.map_key_matches_alternatives::<T>(key, alternatives)?
-      {
+      if !Self::is_unconsumed_map_entry(index, &self.claimed_map_entries) {
+        continue;
+      }
+      let (matched, incomplete) = self.probe_choice_key::<T>(key, alternatives)?;
+      if let Some(reason) = incomplete {
+        self.map_pair_limits.entry(index).or_insert(reason);
+      }
+      if !matched {
         continue;
       }
       let errors = self.map_value_errors::<T>(&entry.entry_type, key, value)?;
@@ -1523,7 +1528,7 @@ impl<'a> CBORValidator<'a> {
   {
     for (index, (key, _)) in entries.iter().enumerate() {
       if !Self::is_unconsumed_map_entry(index, &self.claimed_map_entries)
-        && self.map_key_matches_alternatives::<T>(key, alternatives)?
+        && self.probe_choice_key::<T>(key, alternatives)?.0
       {
         return Ok(true);
       }
@@ -1708,14 +1713,15 @@ impl<'a> CBORValidator<'a> {
     Ok(true)
   }
 
-  fn map_key_matches_alternatives<T: std::fmt::Debug + 'static>(
+  fn probe_choice_key<T: std::fmt::Debug + 'static>(
     &self,
     key: &Value,
     alternatives: &[Type1<'a>],
-  ) -> std::result::Result<bool, Error<T>>
+  ) -> std::result::Result<(bool, Option<&'static str>), Error<T>>
   where
     cbor::Error<T>: From<cbor::Error<std::io::Error>>,
   {
+    let mut incomplete = None;
     for alternative in alternatives {
       if !key_domain_admits(&self.state, alternative, key) {
         continue;
@@ -1724,10 +1730,11 @@ impl<'a> CBORValidator<'a> {
       probe.state.data_location = key_probe_location(&self.state.data_location, key);
       probe.visit_type1(alternative)?;
       if probe.errors.is_empty() {
-        return Ok(true);
+        return Ok((true, None));
       }
+      incomplete = incomplete.or_else(|| first_map_unwrap_limit(&probe.errors));
     }
-    Ok(false)
+    Ok((false, incomplete))
   }
 
   fn map_value_errors<T: std::fmt::Debug + 'static>(
@@ -1890,6 +1897,10 @@ impl<'a> CBORValidator<'a> {
       if cv.errors.is_empty() {
         self.claimed_map_entries.push(entry_index);
         match_count += 1;
+      } else if Self::member_key_has_cut(entry) {
+        self.claimed_map_entries.push(entry_index);
+        self.errors.append(&mut cv.errors);
+        break;
       } else {
         self.defer_map_pair_limit(entry_index, &cv.errors);
       }
@@ -2948,6 +2959,7 @@ impl<'a> CBORValidator<'a> {
               };
               let result = self.seq_match_group(group, elems, cursor, ctx);
               scope.restore(&mut self.state);
+              ctx.partial_unwrap_limit = ctx.partial_unwrap_limit.or(target.limit);
               if matches!(result, Ok(None)) {
                 ctx.unwrap_limit = ctx.unwrap_limit.or(target.limit);
               }
@@ -3205,12 +3217,15 @@ impl<'a> CBORValidator<'a> {
     let initial_error_count = self.errors.len();
     let checkpoint = self.clone();
     let mut choice_errors = Vec::new();
+    let retry_uncovered = map_keys.is_some()
+      && group.group_choices.len() > 1
+      && MapUnwrapReachability::in_choices(&self.state, &group.group_choices);
 
     for group_choice in group.group_choices.iter() {
       let mut candidate = checkpoint.clone();
       candidate.errors.clear();
       let committed = if let Some(keys) = map_keys {
-        candidate.visit_map_choice(group_choice, keys)?
+        candidate.visit_map_choice(group_choice, keys, retry_uncovered)?
       } else {
         candidate.visit_group_choice(group_choice)?;
         candidate.errors.is_empty()
@@ -3235,6 +3250,7 @@ impl<'a> CBORValidator<'a> {
     &mut self,
     choice: &GroupChoice<'a>,
     keys: &[Value],
+    retry_uncovered: bool,
   ) -> std::result::Result<bool, Error<T>>
   where
     cbor::Error<T>: From<cbor::Error<std::io::Error>>,
@@ -3244,8 +3260,10 @@ impl<'a> CBORValidator<'a> {
       let result = self.visit_group_choice(choice);
       self.map_unwrap_choices = previous;
       result?;
-      let committed =
-        self.errors.is_empty() && (self.check_unclaimed_map_pairs(keys) || self.errors.is_empty());
+      let committed = self.errors.is_empty() && {
+        let parent_visible = self.check_unclaimed_map_pairs(keys);
+        self.errors.is_empty() || (!retry_uncovered && parent_visible)
+      };
       self.report_failed_map_limit(keys);
       return Ok(committed);
     }
@@ -3289,7 +3307,7 @@ impl<'a> CBORValidator<'a> {
         if let Some(reason) = choices.unwrap_diagnostics.failed {
           self.add_error(reason.into());
         }
-        return Ok(parent_visible && !choices.saw_unwrap);
+        return Ok(parent_visible && !choices.saw_unwrap && !retry_uncovered);
       }
       drop(choices);
       if self
@@ -4892,7 +4910,7 @@ where
           let elems = a.clone();
           let mut ctx = ArraySeqCtx::default();
           let matched = self.seq_match_group::<T>(group, &elems, 0, &mut ctx)?;
-          if let Some(reason) = ctx.unwrap_limit {
+          if let Some(reason) = ctx.coverage_limit(matched, elems.len()) {
             self.add_error(reason.into());
           }
           match matched {
@@ -7216,6 +7234,8 @@ mod tests {
       ("+ tstr => (bool / item<wrapped>)", true),
       ("+ (tstr / uint) => (bool / item<wrapped>)", true),
       ("+ (tstr / uint) => (bool / item<wrapped>), a: uint", false),
+      ("* (item<wrapped> / \"b\") => bool", true),
+      ("* (item<wrapped> / \"b\") => bool, a: uint", false),
     ] {
       let schema = format!(
         "root = {{ * tstr => any }} .ne {{ {controller} }}\nitem<T> = ~T\nwrapped = #6.100(uint)"
