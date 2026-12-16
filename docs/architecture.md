@@ -141,9 +141,9 @@ optional group or replaying a choice does not refund those visits. Each
 uncached expansion uses the shared validation allowance, even after eviction
 of a previously expanded operand. CBOR generic group calls share the named
 rule depth limit and distinguish resolved arguments and claimed-pair progress.
-Single-member non-cut unwraps with no upper bound validate repetitions in one
-member pass. Bounded repetitions keep transactional claims so later members
-can reassign pairs.
+Single-member non-cut unwraps with a primitive key matcher and no upper bound
+validate repetitions in one member pass. Bounded or structural-key repetitions
+keep transactional claims so later members can reassign pairs.
 CBOR tracks physical pair ownership in an index and charges repeated group
 attempts and batched member passes by the number of pairs before copying or
 scanning the map. Rollback does not refund that work.

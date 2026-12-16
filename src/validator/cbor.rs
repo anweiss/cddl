@@ -2600,7 +2600,7 @@ impl<'a> CBORValidator<'a> {
     let scope = MapUnwrap::enter(&mut self.state, marker);
     let result = if let (Some(occur), Some(member)) = (
       occurrence.filter(|_| max.is_none()),
-      Self::single_repeatable_map_member(group),
+      self.single_batchable_map_member(group, None),
     ) {
       let prior_occurrence = self.state.occurrence.take();
       let result = self.visit_repeating_map_member(member, Some(occur));
@@ -2706,7 +2706,16 @@ impl<'a> CBORValidator<'a> {
       {
         return self.visit_choice_key_entry::<T>(ge, key_type, &alternatives, is_cut);
       }
-      if self.repeating_map_group && Self::is_repeatable_map_member(entry) {
+      if self.repeating_map_group
+        && matches!(
+          ge.as_ref(),
+          ValueMemberKeyEntry {
+            occur: None,
+            member_key: Some(MemberKey::Type1 { is_cut: false, .. }),
+            ..
+          }
+        )
+      {
         return self.visit_one_complete_map_pair(ge);
       }
     }
@@ -2780,31 +2789,81 @@ impl<'a> CBORValidator<'a> {
     let Rule::Group { rule, .. } = rule_from_ident(self.state.cddl, &entry.name)? else {
       return None;
     };
+    let params = rule.generic_params.as_ref();
     match &rule.entry {
       GroupEntry::InlineGroup {
         occur: None, group, ..
-      } => Self::single_repeatable_map_member(group),
-      member => Self::is_repeatable_map_member(member).then_some(member),
+      } => self.single_batchable_map_member(group, params),
+      member => self
+        .is_batchable_map_member(member, params)
+        .then_some(member),
     }
   }
 
-  fn single_repeatable_map_member<'g>(group: &'g Group<'a>) -> Option<&'g GroupEntry<'a>> {
+  fn single_batchable_map_member<'g>(
+    &self,
+    group: &'g Group<'a>,
+    params: Option<&GenericParams<'a>>,
+  ) -> Option<&'g GroupEntry<'a>> {
     let [choice] = group.group_choices.as_slice() else {
       return None;
     };
     let [(entry, _)] = choice.group_entries.as_slice() else {
       return None;
     };
-    Self::is_repeatable_map_member(entry).then_some(entry)
+    self.is_batchable_map_member(entry, params).then_some(entry)
   }
 
-  fn is_repeatable_map_member(entry: &GroupEntry<'a>) -> bool {
-    match entry {
-      GroupEntry::ValueMemberKey { ge, .. } => {
-        ge.occur.is_none() && matches!(ge.member_key, Some(MemberKey::Type1 { is_cut: false, .. }))
-      }
-      _ => false,
+  fn is_batchable_map_member(
+    &self,
+    entry: &GroupEntry<'a>,
+    params: Option<&GenericParams<'a>>,
+  ) -> bool {
+    let GroupEntry::ValueMemberKey { ge, .. } = entry else {
+      return false;
+    };
+    let Some(MemberKey::Type1 {
+      t1, is_cut: false, ..
+    }) = &ge.member_key
+    else {
+      return false;
+    };
+    let Type2::Typename {
+      ident,
+      generic_args: None,
+      ..
+    } = &t1.type2
+    else {
+      return false;
+    };
+    if ge.occur.is_some()
+      || t1.operator.is_some()
+      || ident.socket.is_some()
+      || params.is_some_and(|params| params.params.iter().any(|param| param.param == *ident))
+    {
+      return false;
     }
+    // Only the primitive identifier visitor is known to collect a full batch.
+    // A structural key visitor can select just one physical pair.
+    let cddl = self.state.cddl;
+    evaluation_rule_from_ident(&self.state, ident).is_none()
+      && type_choice_types_from_ident(cddl, ident).is_empty()
+      && generic_argument_for_ident(&self.state, ident).is_none()
+      && (matches!(
+        lookup_ident(ident.ident),
+        Token::ANY
+          | Token::TSTR
+          | Token::TEXT
+          | Token::BSTR
+          | Token::BYTES
+          | Token::BOOL
+          | Token::NIL
+          | Token::NULL
+          | Token::UNDEFINED
+          | Token::BIGUINT
+          | Token::BIGNINT
+          | Token::BIGINT
+      ) || ident_numeric_kind(cddl, ident).is_some())
   }
 
   fn visit_repeating_map_member<T: std::fmt::Debug + 'static>(
@@ -2832,14 +2891,33 @@ impl<'a> CBORValidator<'a> {
   where
     cbor::Error<T>: From<cbor::Error<std::io::Error>>,
   {
-    // Use the candidate matcher to find one complete pair and record a movable claim.
-    let prior = self.state.occurrence.replace(Occur::Exact {
-      lower: Some(1),
-      upper: Some(1),
-      #[cfg(feature = "ast-span")]
-      span: Default::default(),
-    });
-    let result = self.visit_value_member_key_entry(member);
+    let (Value::Map(pairs), Some(MemberKey::Type1 { t1, .. })) = (&self.cbor, &member.member_key)
+    else {
+      return self.visit_value_member_key_entry(member);
+    };
+    let mut indices = Vec::new();
+    for (index, (key, _)) in pairs.iter().enumerate() {
+      if self.claimed_map_entries.contains(&index) {
+        continue;
+      }
+      let (matched, incomplete) =
+        self.probe_choice_key::<T>(key, std::slice::from_ref(t1.as_ref()))?;
+      if let Some(reason) = incomplete {
+        self.map_pair_limits.entry(index).or_insert(reason);
+      }
+      if matched {
+        indices.push(index);
+      }
+    }
+    let prior = self.state.occurrence.take();
+    let result = self.validate_member_candidate_values::<T>(
+      member,
+      MapEntryCandidates {
+        indices,
+        retry_assignment: false,
+      },
+      self.state.data_location.clone(),
+    );
     self.state.occurrence = prior;
     result
   }
@@ -6145,7 +6223,7 @@ where
     }
     if let (Some(occurrence), Some(member)) = (
       occur.filter(|_| max.is_none()),
-      Self::single_repeatable_map_member(g),
+      self.single_batchable_map_member(g, None),
     ) {
       return self.visit_repeating_map_member(member, Some(occurrence));
     }

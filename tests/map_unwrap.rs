@@ -498,6 +498,40 @@ fn bounded_cbor_repetitions_can_reassign_pairs_to_required_siblings() {
 }
 
 #[test]
+fn repeating_unwrapped_cbor_rows_match_each_composite_key_value_pair() {
+  use ciborium::value::Value;
+
+  let key_map = |n: i32| Value::Map(vec![(Value::Text("x".into()), Value::Integer(n.into()))]);
+  let key_array = |n: i32| Value::Array(vec![Value::Integer(n.into())]);
+  for (key_type, key) in [
+    ("{ x: uint }", key_map as fn(i32) -> Value),
+    ("[uint]", key_array),
+  ] {
+    for (body, first_value, valid) in [
+      ("* ~row", Value::Text("red".into()), true),
+      ("* ~row", Value::Bool(true), false),
+      ("* ~row, * any => bool", Value::Bool(true), true),
+    ] {
+      let schema = format!("r = {{ {body} }}\nrow = {{ {key_type} => tstr }}");
+      let input = Value::Map(vec![
+        (key(1), first_value),
+        (key(2), Value::Text("green".into())),
+        (key(3), Value::Text("blue".into())),
+      ]);
+      let mut bytes = Vec::new();
+      ciborium::into_writer(&input, &mut bytes).unwrap();
+      let result = cddl::validate_cbor_from_slice(
+        &schema,
+        &bytes,
+        #[cfg(feature = "additional-controls")]
+        None,
+      );
+      assert_eq!(result.is_ok(), valid, "{schema}: {result:?}");
+    }
+  }
+}
+
+#[test]
 fn unwrap_resolves_named_type_extensions() {
   for schema in [
     "r = { ~m }\nm = { a: tstr }\nm /= {}",
