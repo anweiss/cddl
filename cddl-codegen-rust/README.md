@@ -113,12 +113,15 @@ feature in `[dependencies]`. Depending on the schema, it also needs
 `ciborium` for CBOR tags, wire-preserving choices, and integer-keyed optional
 groups or group choices, and `serde_json` for the default `any` representation.
 Epoch timestamps and wire-preserving choices also need
-`cddl = { version = "0.10.8", default-features = false, features = ["codegen-runtime"] }`
+`cddl = { version = "0.11.0", default-features = false, features = ["codegen-runtime"] }`
 to share `cddl::codegen::Epoch` and the decoding budget across generated types.
 When testing against the workspace before release, use a path dependency on
-its `cddl` crate instead. These belong in `[dependencies]`, even if the
-application only uses JSON. Custom type paths must resolve in the generated
-code's module.
+its `cddl` crate instead. Regenerate existing output and keep the runtime
+dependency available as `cddl` in `[dependencies]`, even if the application
+only uses JSON. Custom type paths must resolve in the generated code's module.
+
+Optional map fields without a field-level CBOR tag distinguish an absent key
+from a present `null`. A present value is decoded against the field's CDDL type.
 
 The library preserves the macros' existing mappings and limitations; it does
 not enforce all CDDL constraints or validate that custom Rust type strings

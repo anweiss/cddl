@@ -64,7 +64,7 @@ numeric-pair = float-pair / uint-pair
 
 maybe-uint = uint / null
 maybe-bytes = bstr / null
-optional-record = { ? k: maybe-uint, ? data: maybe-bytes, ? inline: (bstr / null) } / int
-optional-group-record = { ? k: maybe-uint, (when: tdate // start: tdate) }
+optional-record = { ? k: maybe-uint, ? data: maybe-bytes, ? inline: (bstr / null), ? plain: uint } / int
+optional-group-record = { ? k: maybe-uint, ? plain: uint, (when: tdate // start: tdate) }
 started-at = { at: time }
 finished-at = { at: time }

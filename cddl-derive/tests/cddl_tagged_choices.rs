@@ -430,6 +430,22 @@ fn optional_fields_distinguish_absence_from_null() {
 }
 
 #[test]
+fn non_nullable_optional_fields_reject_present_null() {
+  let key = |name: &str| Value::Text(name.into());
+  let record = Value::Map(vec![(key("plain"), Value::Null)]);
+  let with_group = Value::Map(vec![(key("when"), date()), (key("plain"), Value::Null)]);
+  assert!(ciborium::from_reader::<OptionalRecord, _>(to_cbor(&record).as_slice()).is_err());
+  assert!(
+    ciborium::from_reader::<OptionalGroupRecord, _>(to_cbor(&with_group).as_slice()).is_err()
+  );
+  assert!(serde_json::from_value::<OptionalRecord>(serde_json::json!({"plain":null})).is_err());
+  assert!(serde_json::from_value::<OptionalGroupRecord>(
+    serde_json::json!({"when":DATE,"plain":null})
+  )
+  .is_err());
+}
+
+#[test]
 fn independently_generated_epoch_fields_and_aliases_interoperate() {
   #[cddl(path = "tests/fixtures/tagged_choices.cddl", rule = "started-at")]
   struct Start;

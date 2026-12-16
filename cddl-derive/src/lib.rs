@@ -182,7 +182,7 @@
 //! serde_with = { version = "3", features = ["macros"] }
 //! ciborium = "0.2"
 //! serde_json = "1"
-//! cddl = { version = "0.10.8", default-features = false, features = ["codegen-runtime"] }
+//! cddl = { version = "0.11.0", default-features = false, features = ["codegen-runtime"] }
 //! ```
 //!
 //! Keep the dependency names shown here: generated paths refer to `serde`,
