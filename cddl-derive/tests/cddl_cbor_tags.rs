@@ -160,3 +160,17 @@ fn epochs_preserve_integer_and_fractional_wire_values() {
     assert_eq!(serde_json::to_string(&direct).unwrap(), json);
   }
 }
+
+#[test]
+fn epoch_codec_preserves_full_cbor_integer_range() {
+  for (header, json) in [
+    (0x3b, r#"{"t":-18446744073709551616}"#),
+    (0x1b, r#"{"t":18446744073709551615}"#),
+  ] {
+    let mut wire = vec![0xa1, 0x61, b't', 0xc1, header];
+    wire.extend_from_slice(&[0xff; 8]);
+    let decoded: TimeRecord = ciborium::from_reader(wire.as_slice()).unwrap();
+    assert_eq!(to_cbor(&decoded), wire);
+    assert_eq!(serde_json::to_string(&decoded).unwrap(), json);
+  }
+}

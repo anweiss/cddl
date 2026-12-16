@@ -413,11 +413,18 @@ fn explicit_cbor_tags_have_encoding_adapters() {
 
 #[test]
 fn nonliteral_tag_choices_report_unsupported_constraints() {
-  let error = generate_rust_code("t = #6.<uint>(bstr) / tstr").unwrap_err();
-  assert!(
-    error.to_string().contains("non-literal tag constraints"),
-    "{error}"
-  );
+  let source = "t = (#6.<uint>(bstr)) / tstr\nrecord = { n: uint }\nwrapper = { tag: t }";
+  let options = CodegenOptions::default();
+  assert!(generate_rust_code_for_rule(source, "record", None, &options).is_ok());
+  for error in [
+    generate_rust_code(source).unwrap_err(),
+    generate_rust_code_for_rule(source, "wrapper", None, &options).unwrap_err(),
+  ] {
+    assert!(
+      error.to_string().contains("non-literal tag constraints"),
+      "{error}"
+    );
+  }
 }
 
 #[test]

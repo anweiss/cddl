@@ -189,6 +189,9 @@
 //! `serde_with`, `ciborium`, `serde_json`, and `cddl` directly. A custom `any_type` or
 //! `substitute` path also requires its defining crate to be available to the
 //! consumer. You can omit schema-specific dependencies using the table below.
+//! When Cargo builds the generator and a minimal runtime with different
+//! features on the same architecture, pass your host triple as `--target`
+//! (see `rustc -vV`) to separate their artifacts.
 //!
 //! Generated types always depend on `serde`. Some CDDL constructs pull in
 //! additional crates, and only when the schema actually uses them:
@@ -199,7 +202,8 @@
 //! | `tdate`, `uri`, `b64url`, `b64legacy`, `regexp` | the inner type plus a CBOR tag serde helper | `ciborium` |
 //! | `time` | shared `Epoch` and a CBOR tag serde helper | `ciborium`, `cddl` (feature `codegen-runtime`) |
 //! | Choices preserving CBOR bytes, tags, raw `ciborium::Value`, or anonymous maps | CBOR choice buffering | `ciborium`, `cddl` (feature `codegen-runtime`) |
-//! | Optional groups or group choices with integer literal keys | routed CBOR map entries preserving integer keys | `ciborium` |
+//! | Integer-keyed group choices | CBOR choice buffering | `ciborium`, `cddl` (feature `codegen-runtime`) |
+//! | Optional groups with integer literal keys | routed CBOR map entries preserving integer keys | `ciborium` |
 //! | `any` | `serde_json::Value` | `serde_json` |
 //!
 //! Generated CBOR paths require `ciborium` at compile time, even in

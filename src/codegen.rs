@@ -3,15 +3,16 @@
 extern crate std;
 
 use core::cell::Cell;
+use core::convert::TryFrom;
 use core::marker::PhantomData;
 use std::rc::Rc;
 
 /// Seconds since the Unix epoch, retaining the integer or float wire type.
-#[derive(Clone, Copy, Debug, serde::Serialize, serde::Deserialize)]
+#[derive(Clone, Copy, Debug, serde::Serialize)]
 #[serde(untagged)]
 pub enum Epoch {
-  /// A signed integer timestamp.
-  Int(i64),
+  /// A signed integer timestamp, including CBOR integers below `i64::MIN`.
+  Int(i128),
   /// An unsigned integer timestamp.
   Uint(u64),
   /// A floating-point timestamp.
@@ -19,12 +20,12 @@ pub enum Epoch {
 }
 
 impl Epoch {
-  fn key(self) -> (u8, u64) {
+  fn key(self) -> (u8, u128) {
     match self {
-      Self::Int(value) if value < 0 => (0, value as u64),
-      Self::Int(value) => (1, value as u64),
-      Self::Uint(value) => (1, value),
-      Self::Float(value) => (2, value.to_bits()),
+      Self::Int(value) if value < 0 => (0, value as u128),
+      Self::Int(value) => (1, value as u128),
+      Self::Uint(value) => (1, value.into()),
+      Self::Float(value) => (2, value.to_bits().into()),
     }
   }
 }
@@ -45,13 +46,49 @@ impl core::hash::Hash for Epoch {
 
 impl From<i64> for Epoch {
   fn from(value: i64) -> Self {
-    Self::Int(value)
+    Self::Int(value.into())
   }
 }
 
 impl From<f64> for Epoch {
   fn from(value: f64) -> Self {
     Self::Float(value)
+  }
+}
+
+impl<'de> serde::Deserialize<'de> for Epoch {
+  fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+    struct EpochVisitor;
+
+    impl<'de> serde::de::Visitor<'de> for EpochVisitor {
+      type Value = Epoch;
+
+      fn expecting(&self, formatter: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        formatter.write_str("integer or floating-point epoch seconds")
+      }
+
+      fn visit_i64<E: serde::de::Error>(self, value: i64) -> Result<Epoch, E> {
+        Ok(Epoch::Int(value.into()))
+      }
+
+      fn visit_i128<E: serde::de::Error>(self, value: i128) -> Result<Epoch, E> {
+        Ok(Epoch::Int(value))
+      }
+
+      fn visit_u64<E: serde::de::Error>(self, value: u64) -> Result<Epoch, E> {
+        Ok(if let Ok(signed) = i64::try_from(value) {
+          Epoch::Int(signed.into())
+        } else {
+          Epoch::Uint(value)
+        })
+      }
+
+      fn visit_f64<E: serde::de::Error>(self, value: f64) -> Result<Epoch, E> {
+        Ok(Epoch::Float(value))
+      }
+    }
+
+    deserializer.deserialize_any(EpochVisitor)
   }
 }
 

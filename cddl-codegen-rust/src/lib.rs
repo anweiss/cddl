@@ -355,7 +355,7 @@ fn apply_alias_encodings(
     preserve_tag_names: true,
     ..opts.clone()
   };
-  let mut metadata = collect_type_defs(cddl, &CommentMap::default(), &metadata_opts)?;
+  let mut metadata = collect_type_defs(cddl, &CommentMap::default(), &metadata_opts, root)?;
   apply_options(&mut metadata, opts);
   let mut aliases: AliasMap = defs
     .iter()
@@ -373,6 +373,7 @@ fn apply_alias_encodings(
   }
   if opts.fundamental_aliases {
     aliases.insert("Any".into(), (opts.any_type().into(), None));
+    aliases.insert("Bstr".into(), ("Vec<u8>".into(), None));
   }
   for name in aliases.keys() {
     if root.is_none() || root == Some(name.as_str()) {
@@ -522,6 +523,15 @@ fn has_wire_payload(def: &RustTypeDef) -> bool {
   }
 }
 
+fn is_wire_sensitive_type(ty: &str, opts: &CodegenOptions) -> bool {
+  ty.starts_with("__cddl_encoding::")
+    || ty.starts_with("__CddlExplicitTag")
+    || ty.trim_start_matches("::") == "ciborium::Value"
+    || (opts.fundamental_aliases
+      && (ty == "Bstr"
+        || (ty == "Any" && opts.any_type().trim_start_matches("::") == "ciborium::Value")))
+}
+
 fn mark_wire_choices(defs: &mut [RustTypeDef], metadata: &[RustTypeDef], opts: &CodegenOptions) {
   let mut wire_sensitive = BTreeSet::new();
   let mut dependents: BTreeMap<_, Vec<_>> = BTreeMap::new();
@@ -532,13 +542,7 @@ fn mark_wire_choices(defs: &mut [RustTypeDef], metadata: &[RustTypeDef], opts: &
       pending.push(name);
     }
     for ty in referenced_fundamental_aliases(std::slice::from_ref(def)) {
-      if ty.starts_with("__cddl_encoding::")
-        || ty.starts_with("__CddlExplicitTag")
-        || ty.trim_start_matches("::") == "ciborium::Value"
-        || (ty == "Any"
-          && opts.fundamental_aliases
-          && opts.any_type().trim_start_matches("::") == "ciborium::Value")
-      {
+      if is_wire_sensitive_type(&ty, opts) {
         if wire_sensitive.insert(name) {
           pending.push(name);
         }
@@ -1061,7 +1065,7 @@ pub fn lower_rust_types_from_ast(
   opts: &CodegenOptions,
 ) -> Result<Vec<RustTypeDef>, CodegenError> {
   let comments = CommentMap::new(source);
-  let mut type_defs = collect_type_defs(cddl, &comments, opts)?;
+  let mut type_defs = collect_type_defs(cddl, &comments, opts, None)?;
   apply_options(&mut type_defs, opts);
   reject_nonprogressing_choices(&type_defs, None)?;
   append_fundamental_aliases(cddl, &mut type_defs, opts, true)?;
@@ -1098,9 +1102,9 @@ pub fn generate_rust_code_for_rule_from_ast(
   opts: &CodegenOptions,
 ) -> Result<String, CodegenError> {
   let comments = CommentMap::new(source);
-  let mut type_defs = collect_type_defs(cddl, &comments, opts)?;
-  apply_options(&mut type_defs, opts);
   let rust_rule_name = to_pascal_case(rule_name);
+  let mut type_defs = collect_type_defs(cddl, &comments, opts, Some(&rust_rule_name))?;
+  apply_options(&mut type_defs, opts);
   reject_nonprogressing_choices(&type_defs, Some(&rust_rule_name))?;
   let mut fundamental_aliases = append_fundamental_aliases(cddl, &mut type_defs, opts, false)?;
   apply_alias_encodings(cddl, &mut type_defs, opts, Some(&rust_rule_name))?;
@@ -1414,6 +1418,7 @@ fn collect_type_defs(
   cddl: &CDDL<'_>,
   comments: &CommentMap,
   opts: &CodegenOptions,
+  root: Option<&str>,
 ) -> Result<Vec<RustTypeDef>, CodegenError> {
   // Group type rules by their generated Rust name in a single pass so that
   // socket/plug alternates (e.g. `$foo /= int` and `$foo /= tstr`) can be
@@ -1484,8 +1489,35 @@ fn collect_type_defs(
     }
   }
   defs.extend(groups.helpers);
+  reject_unsupported_tag_choices(&defs, root, &groups.unsupported_tag_choices)?;
   apply_recursive_boxing(&mut defs);
   Ok(defs)
+}
+
+fn reject_unsupported_tag_choices(
+  defs: &[RustTypeDef],
+  root: Option<&str>,
+  unsupported: &BTreeSet<String>,
+) -> Result<(), CodegenError> {
+  if unsupported.is_empty() {
+    return Ok(());
+  }
+  let affects_output = root.is_none_or(|root| {
+    let index = defs
+      .iter()
+      .enumerate()
+      .map(|(index, def)| (def_name(def), index))
+      .collect();
+    reachable_definitions(root, defs, &index)
+      .into_iter()
+      .any(|i| unsupported.contains(def_name(&defs[i])))
+  });
+  if affects_output {
+    return Err(CodegenError::ConfigurationError(
+      "non-literal tag constraints in choices are not supported".into(),
+    ));
+  }
+  Ok(())
 }
 
 fn rule_is_substituted(rule: &Rule<'_>, substitutions: &BTreeMap<String, String>) -> bool {
@@ -1873,7 +1905,8 @@ fn type_choice_to_variant(
     doc.extend(clean_comment_lines(&attached.0));
   }
   append_choice_docs(&mut doc, comments.docs_for(type1.span.2));
-  match &type1.type2 {
+  let ty = unparenthesized_type2(&type1.type2);
+  match ty {
     Type2::Typename { ident, .. } => {
       let ident_str = ident.ident;
       let variant_name = to_pascal_case(ident_str);
@@ -1962,14 +1995,12 @@ fn type_choice_to_variant(
       })
     }
     Type2::TaggedData { tag: Some(tag), .. } => {
-      let tag = tag.as_literal().ok_or_else(|| {
-        CodegenError::ConfigurationError(
-          "non-literal tag constraints in choices are not supported".into(),
-        )
-      })?;
+      let name = tag
+        .as_literal()
+        .map_or_else(|| "Tagged".into(), |tag| format!("Tag{tag}"));
       Ok(RustEnumVariant {
-        name: format!("Tag{tag}"),
-        inner_type: Some(type2_to_rust_string(&type1.type2, opts)?),
+        name,
+        inner_type: Some(type2_to_rust_string(ty, opts)?),
         doc,
         ..Default::default()
       })
@@ -1983,6 +2014,19 @@ fn type_choice_to_variant(
   }
 }
 
+fn unparenthesized_type2<'s, 'a>(mut ty: &'s Type2<'a>) -> &'s Type2<'a> {
+  while let Type2::ParenthesizedType { pt, .. } = ty {
+    let [choice] = pt.type_choices.as_slice() else {
+      break;
+    };
+    if choice.type1.operator.is_some() {
+      break;
+    }
+    ty = &choice.type1.type2;
+  }
+  ty
+}
+
 /// Resolve group inclusions in map position, without changing ordinary typed
 /// fields or array/tuple lowering.
 struct GroupLowerer<'a, 'b> {
@@ -1993,6 +2037,7 @@ struct GroupLowerer<'a, 'b> {
   helpers: Vec<RustTypeDef>,
   names: std::collections::HashSet<String>,
   visiting: Vec<String>,
+  unsupported_tag_choices: BTreeSet<String>,
 }
 
 fn included_group_helpers(defs: &[RustTypeDef], root: &str) -> Vec<RustTypeDef> {
@@ -2049,7 +2094,11 @@ impl<'a, 'b> GroupLowerer<'a, 'b> {
     source_rule: &str,
   ) -> Result<RustEnumVariant, CodegenError> {
     let mut variant = type_choice_to_variant(choice, self.comments, self.opts)?;
-    if let Some((group, tag)) = Self::inline_choice_map(&choice.type1.type2) {
+    let ty = unparenthesized_type2(&choice.type1.type2);
+    if matches!(ty, Type2::TaggedData { tag: Some(tag), .. } if tag.as_literal().is_none()) {
+      self.unsupported_tag_choices.insert(parent.into());
+    }
+    if let Some((group, tag)) = Self::inline_choice_map(ty) {
       let payload = self.helper_name(parent);
       let fields = self.fields(group, &payload, source_rule)?;
       self.helpers.push(RustTypeDef::Struct {
@@ -2077,7 +2126,10 @@ impl<'a, 'b> GroupLowerer<'a, 'b> {
         let [inner] = t.type_choices.as_slice() else {
           return None;
         };
-        match (&inner.type1.type2, &inner.type1.operator) {
+        match (
+          unparenthesized_type2(&inner.type1.type2),
+          &inner.type1.operator,
+        ) {
           (Type2::Map { group, .. }, None) => Some((group, Some(tag))),
           _ => None,
         }
@@ -2108,6 +2160,7 @@ impl<'a, 'b> GroupLowerer<'a, 'b> {
       helpers: Vec::new(),
       names,
       visiting: Vec::new(),
+      unsupported_tag_choices: BTreeSet::new(),
     }
   }
 
@@ -4661,6 +4714,7 @@ fn render_optional_field_helpers(output: &mut String, plain: bool, encoded: bool
   }
   if encoded {
     output.push_str(r#"
+    #[allow(dead_code)]
     pub(super) struct Present<A>(std::marker::PhantomData<A>);
     impl<'de, T, A: serde_with::DeserializeAs<'de, T>> serde_with::DeserializeAs<'de, Option<T>> for Present<A> {
         fn deserialize_as<D: serde::Deserializer<'de>>(d: D) -> Result<Option<T>, D::Error> {
@@ -5623,8 +5677,13 @@ mod tests {
   #[test]
   fn helper_closure_includes_root_group_enum_payloads_but_not_external_types() {
     let cddl = cddl_from_str("item = { a: int // b: int }\nouter = item / tstr", true).unwrap();
-    let defs =
-      collect_type_defs(&cddl, &CommentMap::default(), &CodegenOptions::default()).unwrap();
+    let defs = collect_type_defs(
+      &cddl,
+      &CommentMap::default(),
+      &CodegenOptions::default(),
+      None,
+    )
+    .unwrap();
     let (root, variants) = defs
       .iter()
       .find_map(|def| match def {

@@ -9,6 +9,12 @@ struct ScopedItem;
 #[cddl(path = "tests/fixtures/tagged_choices.cddl", rule = "t")]
 struct ScopedT;
 
+#[cddl(
+  path = "tests/fixtures/tagged_choices.cddl",
+  rule = "parenthesized-map"
+)]
+struct ScopedParenthesizedMap;
+
 #[cddl(path = "tests/fixtures/tagged_choices.cddl", rule = "nested")]
 struct ScopedNested;
 
@@ -50,6 +56,8 @@ fn type_choices_keep_top_level_and_nested_tags() {
   let nested = Value::Map(vec![(Value::Text("value".into()), date())]);
   assert!(matches!(round_trip::<T>(&nested), T::Value(record) if record.value == DATE));
   assert!(matches!(round_trip::<ScopedT>(&nested), ScopedT::Value(record) if record.value == DATE));
+  round_trip::<ParenthesizedMap>(&nested);
+  round_trip::<ScopedParenthesizedMap>(&nested);
   for wire in [date(), nested] {
     validate_cbor_from_slice(schema, &to_cbor(&wire), None).unwrap();
   }
@@ -57,6 +65,18 @@ fn type_choices_keep_top_level_and_nested_tags() {
   let json = serde_json::json!({"value": DATE});
   let value: T = serde_json::from_value(json.clone()).unwrap();
   assert_eq!(serde_json::to_value(value).unwrap(), json);
+}
+
+#[test]
+fn nested_byte_choices_preserve_bytes_with_fundamental_aliases() {
+  mod aliased {
+    cddl_derive::cddl_typegen!(
+      "tests/fixtures/tagged_choices.cddl",
+      fundamental_aliases = true
+    );
+  }
+  round_trip::<aliased::NestedBytesOrText>(&Value::Bytes(vec![0, 255]));
+  round_trip::<aliased::NestedBytesOrText>(&Value::Text("bytes".into()));
 }
 
 #[test]
