@@ -997,6 +997,7 @@ impl<'a> CBORValidator<'a> {
           probe.errors.clear();
           probe.state.ctrl = None;
           probe.state.is_ctrl_map_equality = false;
+          probe.complete_map_choices = true;
           probe.visit_type2(target)?;
           if !probe.errors.is_empty() {
             self.errors.append(&mut probe.errors);
@@ -1005,7 +1006,9 @@ impl<'a> CBORValidator<'a> {
           let ctrl = self.state.ctrl.replace(ControlOperator::EQ);
           // Closed-map matching checks actual coverage, including repetitions.
           let equality = std::mem::replace(&mut self.state.is_ctrl_map_equality, false);
+          let complete = std::mem::replace(&mut self.complete_map_choices, true);
           let result = self.visit_type2(controller);
+          self.complete_map_choices = complete;
           self.state.ctrl = ctrl;
           self.state.is_ctrl_map_equality = equality;
           return result;
@@ -1038,6 +1041,7 @@ impl<'a> CBORValidator<'a> {
     target_validator.errors.clear();
     target_validator.state.ctrl = None;
     target_validator.state.is_ctrl_map_equality = false;
+    target_validator.complete_map_choices = true;
     target_validator.visit_type2(target)?;
     if !target_validator.errors.is_empty() {
       self.errors.append(&mut target_validator.errors);
@@ -1185,13 +1189,13 @@ impl<'a> CBORValidator<'a> {
     })
   }
 
-  fn single_pair_validates_entry<T: std::fmt::Debug + 'static>(
+  fn probe_single_pair<T: std::fmt::Debug + 'static>(
     &self,
     entry: &ValueMemberKeyEntry<'a>,
     generic_context: Option<&GenericEvaluationContext<'a>>,
     key: Value,
     value: Value,
-  ) -> std::result::Result<bool, Error<T>>
+  ) -> std::result::Result<(bool, Option<&'static str>), Error<T>>
   where
     cbor::Error<T>: From<cbor::Error<std::io::Error>>,
   {
@@ -1231,7 +1235,15 @@ impl<'a> CBORValidator<'a> {
       None => candidate.visit_value_member_key_entry(&required_entry)?,
     }
 
-    Ok(candidate.errors.is_empty() && candidate.single_entry_claims.len() == 1)
+    let matched = candidate.errors.is_empty() && candidate.single_entry_claims.len() == 1;
+    let incomplete = (!matched)
+      .then(|| {
+        first_map_unwrap_limit(&candidate.errors)
+          .or_else(|| candidate.map_pair_limits.get(&0).copied())
+          .or(candidate.omitted_map_limit)
+      })
+      .flatten();
+    Ok((matched, incomplete))
   }
 
   /// Finds an augmenting path in the member-to-map-pair compatibility graph.
@@ -1312,15 +1324,18 @@ impl<'a> CBORValidator<'a> {
     }
 
     let mut compatibility = vec![vec![false; entry_indices.len()]; claim_positions.len()];
+    let mut incomplete = None;
     for (claim_slot, entry) in claim_entries.iter().enumerate() {
       for (entry_slot, entry_index) in entry_indices.iter().enumerate() {
         let (key, value) = entries[*entry_index].clone();
-        compatibility[claim_slot][entry_slot] = self.single_pair_validates_entry::<T>(
+        let (matched, limit) = self.probe_single_pair::<T>(
           entry,
           claim_generic_contexts[claim_slot].as_ref(),
           key,
           value,
         )?;
+        compatibility[claim_slot][entry_slot] = matched;
+        incomplete = incomplete.or(limit);
       }
     }
 
@@ -1333,6 +1348,7 @@ impl<'a> CBORValidator<'a> {
         &mut visited_entries,
         &mut entry_owners,
       ) {
+        self.omitted_map_limit = self.omitted_map_limit.or(incomplete);
         return Ok(false);
       }
     }
@@ -1680,6 +1696,7 @@ impl<'a> CBORValidator<'a> {
       })
       .collect();
     let mut compatibility = vec![vec![false; candidates.len()]; movable.len()];
+    let mut incomplete = None;
     for (claim_slot, position) in movable.iter().enumerate() {
       let claim = &self.single_entry_claims[*position];
       let Some(entry) = claim.entry.clone() else {
@@ -1687,12 +1704,10 @@ impl<'a> CBORValidator<'a> {
       };
       for (entry_slot, index) in candidates.iter().enumerate() {
         let (key, value) = entries[*index].clone();
-        compatibility[claim_slot][entry_slot] = self.single_pair_validates_entry::<T>(
-          &entry,
-          claim.generic_context.as_ref(),
-          key,
-          value,
-        )?;
+        let (matched, limit) =
+          self.probe_single_pair::<T>(&entry, claim.generic_context.as_ref(), key, value)?;
+        compatibility[claim_slot][entry_slot] = matched;
+        incomplete = incomplete.or(limit);
       }
     }
     let mut entry_owners = vec![None; candidates.len()];
@@ -1704,6 +1719,7 @@ impl<'a> CBORValidator<'a> {
         &mut visited_entries,
         &mut entry_owners,
       ) {
+        self.omitted_map_limit = self.omitted_map_limit.or(incomplete);
         return Ok(false);
       }
     }
@@ -1780,6 +1796,7 @@ impl<'a> CBORValidator<'a> {
       );
     }
     self.state.occurrence = None;
+    let is_cut = Self::member_key_has_cut(entry);
     let mut value_errors = Vec::new();
     for index in candidates.indices {
       let Value::Map(entries) = &self.cbor else {
@@ -1787,8 +1804,9 @@ impl<'a> CBORValidator<'a> {
       };
       let (key, value) = &entries[index];
       let errors = self.map_value_errors::<T>(&entry.entry_type, key, value)?;
-      if errors.is_empty() {
-        self.claim_choice_key_pair(index, entry, true, false);
+      if errors.is_empty() || is_cut {
+        self.claim_choice_key_pair(index, entry, true, is_cut);
+        self.errors.extend(errors);
         return Ok(());
       }
       self.defer_map_pair_limit(index, &errors);
@@ -2640,6 +2658,9 @@ impl<'a> CBORValidator<'a> {
     }
     if let GroupEntry::TypeGroupname { ge, .. } = entry {
       if matches!(self.cbor, Value::Map(_)) {
+        if self.repeating_named_map_member(ge).is_some() {
+          return self.visit_type_groupname_entry(ge);
+        }
         if let Some((min, max)) = repeated_named_unwrap_bounds(&self.state, entry)
           .or_else(|| self.optional_named_map_group_bounds(ge))
         {
@@ -2687,6 +2708,122 @@ impl<'a> CBORValidator<'a> {
         Some(Rule::Group { .. })
       ))
     .then_some(bounds)
+  }
+
+  fn repeating_named_map_member(
+    &self,
+    entry: &TypeGroupnameEntry<'a>,
+  ) -> Option<&'a GroupEntry<'a>> {
+    let occur = entry.occur.as_ref()?;
+    let (min, max) = occurrence_bounds(Some(occur.occur));
+    if !matches!(self.cbor, Value::Map(_))
+      || min != 0
+      || max == Some(1)
+      || !group_choice_alternates_from_ident(self.state.cddl, &entry.name).is_empty()
+    {
+      return None;
+    }
+    let Rule::Group { rule, .. } = rule_from_ident(self.state.cddl, &entry.name)? else {
+      return None;
+    };
+    let member = match &rule.entry {
+      GroupEntry::InlineGroup {
+        occur: None, group, ..
+      } => {
+        let [choice] = group.group_choices.as_slice() else {
+          return None;
+        };
+        let [(entry, _)] = choice.group_entries.as_slice() else {
+          return None;
+        };
+        entry
+      }
+      member => member,
+    };
+    let GroupEntry::ValueMemberKey { ge, .. } = member else {
+      return None;
+    };
+    if ge.occur.is_some() || !matches!(ge.member_key, Some(MemberKey::Type1 { is_cut: false, .. }))
+    {
+      return None;
+    }
+    Some(member)
+  }
+
+  fn visit_repeating_map_member<T: std::fmt::Debug + 'static>(
+    &mut self,
+    member: &GroupEntry<'a>,
+    occurrence: Option<&Occurrence<'a>>,
+  ) -> visitor::Result<Error<T>>
+  where
+    cbor::Error<T>: From<cbor::Error<std::io::Error>>,
+  {
+    let mut member = member.clone();
+    if let GroupEntry::ValueMemberKey { ge, .. } = &mut member {
+      ge.occur = occurrence.cloned();
+    }
+    self.visit_group_entry(&member)
+  }
+
+  fn visit_generic_group_reference<T: std::fmt::Debug + 'static>(
+    &mut self,
+    entry: &TypeGroupnameEntry<'a>,
+    args: &GenericArgs<'a>,
+    rule: &Rule<'a>,
+    repeating_member: Option<&GroupEntry<'a>>,
+  ) -> visitor::Result<Error<T>>
+  where
+    cbor::Error<T>: From<cbor::Error<std::io::Error>>,
+  {
+    let resolved_args = self.resolve_generic_arguments(args)?;
+    if let Some(gr) = self
+      .state
+      .generic_rules
+      .iter_mut()
+      .find(|gr| gr.name == entry.name.ident)
+    {
+      gr.args.extend(resolved_args);
+    } else if let Some(params) = generic_params_from_rule(rule) {
+      self.state.generic_rules.push(GenericRule {
+        name: entry.name.ident,
+        params,
+        args: resolved_args,
+      });
+    }
+
+    let mut cv = self.new_with_recursion_state(self.cbor.clone());
+    cv.state.data_location = self.state.data_location.clone();
+    cv.map_unwrap_choices = self.map_unwrap_choices.clone();
+    cv.state.eval_generic_rule = Some(entry.name.ident);
+    if let Some(rule) = cv
+      .state
+      .generic_rules
+      .iter_mut()
+      .find(|rule| rule.name == entry.name.ident)
+    {
+      let current_args_start = rule.args.len().saturating_sub(rule.params.len());
+      rule.args = rule.args[current_args_start..].to_vec();
+    }
+    cv.state.is_multi_type_choice = self.state.is_multi_type_choice;
+    cv.state.is_multi_group_choice = self.state.is_multi_group_choice;
+    // Generic groups share the enclosing map's claims but commit atomically.
+    cv.claimed_map_entries = self.claimed_map_entries.clone();
+    cv.single_entry_claims = self.single_entry_claims.clone();
+    if let Some(member) = repeating_member {
+      cv.visit_repeating_map_member(member, entry.occur.as_ref())?;
+    } else {
+      cv.visit_rule(rule)?;
+    }
+
+    if cv.errors.is_empty() {
+      self.claimed_map_entries = std::mem::take(&mut cv.claimed_map_entries);
+      self.single_entry_claims = std::mem::take(&mut cv.single_entry_claims);
+      self.active_single_entry_claim = None;
+    }
+    self.errors.append(&mut cv.errors);
+    self.map_pair_limits.extend(cv.map_pair_limits);
+    self.omitted_map_limit = self.omitted_map_limit.or(cv.omitted_map_limit);
+    Ok(())
   }
 
   // Helper function to resolve a Type2 bound to a usize value
@@ -5876,62 +6013,19 @@ where
       return Ok(());
     }
 
+    let repeating_member = self.repeating_named_map_member(entry);
     self.state.type_group_name_entry = Some(entry.name.ident);
 
     if let Some(ga) = &entry.generic_args {
       if let Some(rule) = rule_from_ident(self.state.cddl, &entry.name) {
-        let resolved_args = self.resolve_generic_arguments(ga)?;
-        if let Some(gr) = self
-          .state
-          .generic_rules
-          .iter_mut()
-          .find(|gr| gr.name == entry.name.ident)
-        {
-          gr.args.extend(resolved_args);
-        } else if let Some(params) = generic_params_from_rule(rule) {
-          self.state.generic_rules.push(GenericRule {
-            name: entry.name.ident,
-            params,
-            args: resolved_args,
-          });
-        }
-
-        let mut cv = self.new_with_recursion_state(self.cbor.clone());
-        cv.state.data_location = self.state.data_location.clone();
-        cv.map_unwrap_choices = self.map_unwrap_choices.clone();
-        cv.state.eval_generic_rule = Some(entry.name.ident);
-        if let Some(rule) = cv
-          .state
-          .generic_rules
-          .iter_mut()
-          .find(|rule| rule.name == entry.name.ident)
-        {
-          let current_args_start = rule.args.len().saturating_sub(rule.params.len());
-          rule.args = rule.args[current_args_start..].to_vec();
-        }
-        cv.state.is_multi_type_choice = self.state.is_multi_type_choice;
-        cv.state.is_multi_group_choice = self.state.is_multi_group_choice;
-        // A named group is semantically equivalent to its parenthesized
-        // definition (RFC 8610 Appendix C), so it participates in the same
-        // transactional map-pair assignment. Inheriting the complete claim
-        // state lets `*` observe width zero, makes `+` reject reuse, and still
-        // allows the direct-claim allocator to reassign earlier parent claims.
-        cv.claimed_map_entries = self.claimed_map_entries.clone();
-        cv.single_entry_claims = self.single_entry_claims.clone();
-        cv.visit_rule(rule)?;
-
-        let child_succeeded = cv.errors.is_empty();
-        if child_succeeded {
-          self.claimed_map_entries = std::mem::take(&mut cv.claimed_map_entries);
-          self.single_entry_claims = std::mem::take(&mut cv.single_entry_claims);
-          self.active_single_entry_claim = None;
-        }
-        self.errors.append(&mut cv.errors);
-        self.map_pair_limits.extend(cv.map_pair_limits);
-        self.omitted_map_limit = self.omitted_map_limit.or(cv.omitted_map_limit);
-
-        return Ok(());
+        return self.visit_generic_group_reference(entry, ga, rule, repeating_member);
       }
+    }
+
+    if let Some(member) = repeating_member {
+      let result = self.visit_repeating_map_member(member, entry.occur.as_ref());
+      self.state.type_group_name_entry = None;
+      return result;
     }
 
     if !group_choice_alternates.is_empty() {
@@ -5979,11 +6073,7 @@ where
           && ge.occur.is_none()
           && matches!(&ge.member_key, Some(MemberKey::Type1 { is_cut: false, .. }))
         {
-          let mut member = entry.clone();
-          if let GroupEntry::ValueMemberKey { ge, .. } = &mut member {
-            ge.occur = Some(occurrence.clone());
-          }
-          return self.visit_group_entry(&member);
+          return self.visit_repeating_map_member(entry, Some(occurrence));
         }
       }
     }

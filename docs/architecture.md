@@ -137,7 +137,9 @@ than the enclosing tag. Actual tagged-payload children inherit numeric work
 while resetting ordinary recursion/negative scopes at a distinct payload location.
 Unwrap depth counts active unwrapping at the current map location. A map also
 limits unwrap visits across all attempts at that location; rolling back an
-optional group or replaying a choice does not refund those visits. An optional
+optional group or replaying a choice does not refund those visits. Each
+uncached expansion uses the shared validation allowance, even after eviction
+of a previously expanded operand. An optional
 attempt cut short by an unwrap limit can be omitted if the remaining members
 cover the map. If no alternative can establish a result, `MapUnwrapLimit`
 reports the incomplete search separately from a schema mismatch. A limited

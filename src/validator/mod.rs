@@ -774,7 +774,6 @@ struct MapUnwrapWork<'a> {
 #[cfg(any(feature = "json", feature = "cbor"))]
 struct MapUnwrapCache<'a> {
   remaining: usize,
-  charged: HashSet<(MapUnwrapMode, String)>,
   entries: VecDeque<(MapUnwrapMode, Arc<MapUnwrap<'a>>)>,
 }
 
@@ -791,7 +790,6 @@ impl<'a> MapUnwrapWork<'a> {
     Self {
       cache: Mutex::new(MapUnwrapCache {
         remaining,
-        charged: HashSet::new(),
         entries: VecDeque::new(),
       }),
     }
@@ -816,16 +814,11 @@ impl<'a> MapUnwrapWork<'a> {
       cache.entries.push_front(entry);
       return Ok(target);
     }
-    let key = (mode, identity);
-    if !cache.charged.contains(&key) {
-      // Bound the retained identities as well as the number of instantiations.
-      cache.remaining = cache
-        .remaining
-        .checked_sub(1 + key.1.len() / 256)
-        .ok_or("map unwrap work limit exceeded")?;
-      cache.charged.insert(key.clone());
-    }
-    let target = Arc::new(MapUnwrap::resolve(cddl, name, args, key.1, mode)?);
+    cache.remaining = cache
+      .remaining
+      .checked_sub(1 + identity.len() / 256)
+      .ok_or("map unwrap work limit exceeded")?;
+    let target = Arc::new(MapUnwrap::resolve(cddl, name, args, identity, mode)?);
     if cache.entries.len() == MAP_UNWRAP_CACHE_SIZE {
       cache.entries.pop_back();
     }
@@ -3932,7 +3925,7 @@ mod tests {
 
   #[cfg(any(feature = "json", feature = "cbor"))]
   #[test]
-  fn repeated_unwraps_reuse_the_expansion_allowance() {
+  fn unwrap_allowance_charges_expansions_but_not_cache_hits() {
     let cddl = cddl_from_str(
       "root = { ~left, ~right }\nleft = { a: int }\nright = { b: int }",
       true,
@@ -3949,7 +3942,7 @@ mod tests {
       #[cfg(feature = "additional-controls")]
       None,
     );
-    let work = MapUnwrapWork::new(1);
+    let work = MapUnwrapWork::new(3);
     let resolve = |index: usize| {
       let GroupEntry::ValueMemberKey { ge, .. } = &group.group_choices[0].group_entries[index].0
       else {
@@ -3960,11 +3953,11 @@ mod tests {
     let expanded = resolve(0).unwrap().unwrap();
     assert!(expanded.group.is_some());
     assert!(Arc::ptr_eq(&expanded, &resolve(0).unwrap().unwrap()));
+    assert_eq!(work.cache.lock().unwrap().remaining, 2);
     work.cache.lock().unwrap().entries.clear();
     assert!(resolve(0).unwrap().unwrap().group.is_some());
-    let incomplete = resolve(1).unwrap().unwrap();
-    assert!(incomplete.group.is_none());
-    assert_eq!(incomplete.limit, Some("map unwrap work limit exceeded"));
+    assert_eq!(work.cache.lock().unwrap().remaining, 1);
+    assert!(resolve(1).unwrap().unwrap().group.is_some());
   }
 
   fn numeric_test_state<'a>(cddl: &'a CDDL<'a>) -> ValidationState<'a> {

@@ -103,6 +103,53 @@ fn negated_map_choices_require_complete_coverage() {
 }
 
 #[test]
+fn map_controls_match_complete_group_choices_on_both_sides() {
+  let data = r#"{"a":1,"b":2}"#;
+  for choices in [
+    "{ a: int // a: int, b: int }",
+    "{ (a: int // a: int, b: int) }",
+    "{ g }",
+  ] {
+    let rules = "\ng = (a: int // a: int, b: int)";
+    check(
+      &format!("r = {choices} .eq {{ a: 1, b: 2 }}{rules}"),
+      data,
+      true,
+    );
+    check(
+      &format!("r = {{ a: 1, b: 2 }} .eq {choices}{rules}"),
+      data,
+      true,
+    );
+    check(
+      &format!("r = {choices} .ne {{ a: 0, b: 0 }}{rules}"),
+      data,
+      true,
+    );
+    check(
+      &format!("r = {choices} .ne {{ a: 1, b: 2 }}{rules}"),
+      data,
+      false,
+    );
+  }
+}
+
+#[test]
+fn repeating_single_member_named_groups_consider_every_pair() {
+  for rules in ["g = (tstr => int)", "g<T> = (tstr => T)"] {
+    let reference = if rules.starts_with("g<") {
+      "g<int>"
+    } else {
+      "g"
+    };
+    let schema = format!("r = {{ * {reference}, * tstr => tstr }}\n{rules}");
+    check(&schema, r#"{"a":"text","b":1,"c":2}"#, true);
+    check(&schema, r#"{"a":1,"b":2,"c":"text"}"#, true);
+    check(&schema, r#"{"a":"text","b":false}"#, false);
+  }
+}
+
+#[test]
 fn map_group_tries_unwrap_after_an_uncovered_non_unwrap_arm() {
   let schema = "r = { a: int // ~members }\nmembers = { a: int, b: bool }";
   check(schema, r#"{"a":1}"#, true);
