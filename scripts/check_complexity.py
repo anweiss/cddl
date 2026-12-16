@@ -14,6 +14,7 @@ BASELINE = ROOT / ".complexity-baseline.json"
 LIMIT = 20
 SOURCE_DIRS = (
     "src/",
+    "cddl-codegen-runtime/src/",
     "cddl-codegen-rust/src/",
     "cddl-derive/src/",
     "cddl-lsp/client/src/",

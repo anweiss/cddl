@@ -4,6 +4,7 @@
 
 - `src/`: Rust library, CLI, AST, parser and JSON/CBOR/CSV validators.
 - `cddl-codegen-rust/`: Rust code generator. `cddl-derive/`: derive macros and standalone consumer.
+- `cddl-codegen-runtime/`: shared Serde types and decoding support for generated code.
 - `cddl-lsp/client/`: VS Code extension; `cddl-lsp/server/`: stdio/IPC language server.
 - `www/`: browser-only playground using the generated web WASM package.
 - `tests/`: native and WASM Rust regressions. `www/tests/` and

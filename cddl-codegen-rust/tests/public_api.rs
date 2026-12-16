@@ -1,7 +1,8 @@
 use cddl_codegen_rust::cddl::parser::cddl_from_str;
 use cddl_codegen_rust::{
   generate_rust_code, generate_rust_code_for_rule, generate_rust_code_for_rule_from_ast,
-  generate_rust_code_from_ast, generate_rust_code_with_options, CodegenError, CodegenOptions,
+  generate_rust_code_from_ast, generate_rust_code_with_options, lower_rust_types_from_ast,
+  render_rust_types, CodegenError, CodegenOptions, RustTypeDef,
 };
 
 #[test]
@@ -42,6 +43,43 @@ fn generates_from_a_caller_managed_ast() {
   let generated = generate_rust_code_from_ast(&cddl, source, &CodegenOptions::default()).unwrap();
 
   assert!(generated.contains("pub struct Person"));
+}
+
+#[test]
+fn callers_can_inspect_and_edit_lowered_types_before_rendering() {
+  let source = "person = { name: tstr, birthday: tdate }";
+  let ast = cddl_from_str(source, false).unwrap();
+  let mut options = CodegenOptions::default();
+  options.non_exhaustive = true;
+  let mut defs = lower_rust_types_from_ast(&ast, source, &options).unwrap();
+  assert_eq!(
+    render_rust_types(&defs, &options).unwrap(),
+    generate_rust_code_from_ast(&ast, source, &options).unwrap()
+  );
+  let [RustTypeDef::Struct { fields, .. }] = defs.as_mut_slice() else {
+    panic!("expected a struct");
+  };
+  assert_eq!(fields[1].tag.unwrap().tag, 0);
+  fields[0].name = "display_name".into();
+
+  let generated = render_rust_types(&defs, &options).unwrap();
+  assert!(generated.contains("#[non_exhaustive]"));
+  assert!(generated.contains("#[serde(rename = \"name\")]\n    pub display_name: String,"));
+}
+
+#[test]
+fn equivalent_alternates_keep_all_docs_on_their_shared_variant() {
+  let source = "; Doc for a.\nu = tstr .regexp \"a\"\n; Doc for b.\nu /= tstr .regexp \"b\"";
+  let options = CodegenOptions::default();
+  let ast = cddl_from_str(source, false).unwrap();
+  for source in [source, ""] {
+    let output = generate_rust_code_from_ast(&ast, source, &options).unwrap();
+    assert!(
+      output.contains("    /// Doc for a.\n    ///\n    /// Doc for b.\n    Tstr(String),"),
+      "{output}"
+    );
+    assert_eq!(output.matches("Tstr(String)").count(), 1);
+  }
 }
 
 #[test]
@@ -190,7 +228,13 @@ fn deduplicating_choices_preserves_distinct_types_and_literals() {
     r#"u = "a" / tstr .regexp "a" / uint .size 1 / tstr .regexp "b" / uint .size 2 / bstr"#,
   )
   .unwrap();
-  let definition = output.split("}\n").next().unwrap();
+  let definition = output
+    .split_once("pub enum U {")
+    .unwrap()
+    .1
+    .split("}\n")
+    .next()
+    .unwrap();
   for variant in ["A,", "Tstr(String),", "Uint(u64),", "Bstr(Vec<u8>),"] {
     assert_eq!(definition.matches(variant).count(), 1, "{output}");
   }
@@ -281,34 +325,36 @@ fn group_substitutions_skip_expansion_and_preserve_optional_references() {
     let error = generate_rust_code_with_options(&source, &options).unwrap_err();
     assert!(error.to_string().contains("not supported"), "{error}");
   }
+  let source = "common = (d: tstr)\nitem = { common, (when: tdate // start: tdate) }";
+  let error = generate_rust_code_with_options(source, &options).unwrap_err();
+  assert!(
+    error.to_string().contains("wire-preserving group choices"),
+    "{error}"
+  );
 }
 
 #[test]
 fn group_choices_do_not_silently_bypass_typed_key_dispatch() {
-  for field in ["? 1 => int", "* tstr => int"] {
-    for source in [
-      format!("item = {{ {field}, (a: tstr // b: tstr) }}"),
-      format!("item = {{ ({field} // b: tstr) }}"),
-    ] {
-      let error = generate_rust_code(&source).unwrap_err();
-      assert!(
-        error.to_string().contains("group choices combined"),
-        "{error}"
-      );
-    }
+  for source in [
+    "item = { * tstr => int, (a: tstr // b: tstr) }",
+    "item = { (* tstr => int // b: tstr) }",
+  ] {
+    let error = generate_rust_code(source).unwrap_err();
+    assert!(
+      error.to_string().contains("group choices combined"),
+      "{error}"
+    );
   }
 }
 
 #[test]
 fn optional_multi_field_groups_do_not_bypass_typed_key_dispatch() {
-  for field in ["1 => int", "* tstr => int"] {
-    let source = format!("item = {{ ? (a: int, {field}) }}");
-    let error = generate_rust_code(&source).unwrap_err();
-    assert!(error.to_string().contains("optional multi-field groups"));
-    let error =
-      generate_rust_code_for_rule(&source, "item", None, &CodegenOptions::default()).unwrap_err();
-    assert!(error.to_string().contains("optional multi-field groups"));
-  }
+  let source = "item = { ? (a: int, * tstr => int) }";
+  let error = generate_rust_code(source).unwrap_err();
+  assert!(error.to_string().contains("optional multi-field groups"));
+  let error =
+    generate_rust_code_for_rule(source, "item", None, &CodegenOptions::default()).unwrap_err();
+  assert!(error.to_string().contains("optional multi-field groups"));
 }
 
 #[test]
@@ -363,4 +409,52 @@ fn explicit_cbor_tags_have_encoding_adapters() {
     generate_rust_code_with_options("buuid = #6.37(bstr)\nrecord = { id: buuid }", &options)
       .unwrap();
   assert!(!output.contains("Tagged<37"));
+}
+
+#[test]
+fn nonliteral_tag_choices_report_unsupported_constraints() {
+  let source = "t = (#6.<uint>(bstr)) / tstr\nrecord = { n: uint }\nwrapper = { tag: t }";
+  let mut options = CodegenOptions::default();
+  assert!(generate_rust_code_for_rule(source, "record", None, &options).is_ok());
+  for error in [
+    generate_rust_code(source).unwrap_err(),
+    generate_rust_code_for_rule(source, "wrapper", None, &options).unwrap_err(),
+  ] {
+    assert!(
+      error.to_string().contains("non-literal tag constraints"),
+      "{error}"
+    );
+  }
+  options
+    .substitutions
+    .insert("wrapper.tag".into(), "String".into());
+  let output = generate_rust_code_for_rule(source, "wrapper", None, &options).unwrap();
+  assert!(output.contains("pub tag: String"));
+  assert!(generate_rust_code_with_options(source, &options).is_err());
+}
+
+#[test]
+fn recursive_choices_must_consume_input_before_reentering_a_choice() {
+  let source = "choice = (reference / null) / tstr\nreference = choice";
+  assert!(matches!(
+    generate_rust_code(source),
+    Err(CodegenError::ConfigurationError(message))
+      if message == "recursive choice 'Choice' does not consume input"
+  ));
+  let productive = "choice = { next: reference } / tstr\nreference = choice";
+  assert!(generate_rust_code(productive).is_ok());
+}
+
+#[test]
+fn scoped_generation_rejects_only_reachable_nonprogressing_choices() {
+  let source = "choice = reference / null\nreference = choice\nrecord = { n: uint }\nwrapper = { xs: [* choice] }";
+  let options = CodegenOptions::default();
+  assert!(generate_rust_code_for_rule(source, "record", None, &options).is_ok());
+  for root in ["choice", "wrapper"] {
+    assert!(matches!(
+      generate_rust_code_for_rule(source, root, None, &options),
+      Err(CodegenError::ConfigurationError(message))
+        if message == "recursive choice 'Choice' does not consume input"
+    ));
+  }
 }

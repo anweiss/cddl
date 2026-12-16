@@ -17,10 +17,10 @@ use displaydoc::Display;
 #[cfg(not(feature = "std"))]
 use alloc::string::{String, ToString};
 
-#[cfg(target_arch = "wasm32")]
+#[cfg(all(target_arch = "wasm32", feature = "std"))]
 use wasm_bindgen::prelude::*;
 
-#[cfg(target_arch = "wasm32")]
+#[cfg(all(target_arch = "wasm32", feature = "std"))]
 use serde::Serialize;
 
 /// Alias for `Result` with an error of type `cddl::parser::Error`
@@ -81,7 +81,6 @@ pub fn cddl_from_str(input: &str, print_stderr: bool) -> std::result::Result<CDD
 
 /// Returns a `ast::CDDL` from a `&str` (no_std version, no stderr output)
 #[cfg(not(feature = "std"))]
-#[cfg(not(target_arch = "wasm32"))]
 pub fn cddl_from_str(input: &str, _print_stderr: bool) -> core::result::Result<CDDL<'_>, String> {
   pest_bridge::cddl_from_pest_str(input).map_err(|e| e.to_string())
 }
@@ -159,7 +158,7 @@ impl CDDL<'_> {
 ///   console.error(e);
 /// }
 /// ```
-#[cfg(target_arch = "wasm32")]
+#[cfg(all(target_arch = "wasm32", feature = "std"))]
 #[wasm_bindgen]
 pub fn cddl_from_str(input: &str) -> result::Result<JsValue, JsValue> {
   #[derive(Serialize)]
@@ -214,7 +213,7 @@ pub fn cddl_from_str(input: &str) -> result::Result<JsValue, JsValue> {
 ///   console.log('Valid CDDL');
 /// }
 /// ```
-#[cfg(target_arch = "wasm32")]
+#[cfg(all(target_arch = "wasm32", feature = "std"))]
 #[wasm_bindgen]
 pub fn validate_cddl_from_str(input: &str, check_refs: bool) -> result::Result<JsValue, JsValue> {
   let errors = pest_bridge::validate_cddl(input, check_refs);

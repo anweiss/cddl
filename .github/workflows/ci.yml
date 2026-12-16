@@ -11,6 +11,7 @@ on:
       - 'Cargo.lock'
       - 'src/**'
       - 'tests/**'
+      - 'cddl-codegen-runtime/**'
       - 'cddl-codegen-rust/**'
       - 'cddl-derive/**'
   pull_request:
@@ -42,7 +43,8 @@ jobs:
           cargo +${{ matrix.rust_toolchain }} check --locked --all --bins --examples --tests
 
       - name: Check standalone derive consumer
-        run: cargo +${{ matrix.rust_toolchain }} check --locked --tests --manifest-path cddl-derive/tests/consumer/Cargo.toml
+        run: |
+          cargo +${{ matrix.rust_toolchain }} check --locked --tests --manifest-path cddl-derive/tests/consumer/Cargo.toml
 
       - name: Install thumbv7em-none-eabihf target
         run: rustup target add thumbv7em-none-eabihf --toolchain ${{ matrix.rust_toolchain }}
@@ -86,6 +88,10 @@ jobs:
         run: |
           cargo +${{ matrix.rust_toolchain }} check -p cddl --lib --target wasm32-unknown-unknown --features modules
 
+      - name: Check runtime-only compilation for wasm target
+        run: |
+          cargo +${{ matrix.rust_toolchain }} check --locked -p cddl-codegen-runtime --lib --target wasm32-unknown-unknown
+
   test-suite:
     strategy:
       matrix:
@@ -117,7 +123,8 @@ jobs:
           cargo +${{ matrix.rust_toolchain }} test -p cddl --features modules -- --nocapture
 
       - name: Test standalone derive consumer
-        run: cargo +${{ matrix.rust_toolchain }} test --locked --manifest-path cddl-derive/tests/consumer/Cargo.toml
+        run: |
+          cargo +${{ matrix.rust_toolchain }} test --locked --manifest-path cddl-derive/tests/consumer/Cargo.toml
 
       - name: Run native tests with the LSP feature
         if: matrix.os == 'ubuntu-latest'
@@ -218,4 +225,4 @@ jobs:
       - name: cargo +${{ matrix.rust_toolchain }} clippy
         if: ${{ always() }}
         run: |
-          cargo +${{ matrix.rust_toolchain }} clippy -p cddl -p cddl-codegen-rust --lib --target wasm32-unknown-unknown
+          cargo +${{ matrix.rust_toolchain }} clippy -p cddl -p cddl-codegen-rust -p cddl-codegen-runtime --lib --target wasm32-unknown-unknown

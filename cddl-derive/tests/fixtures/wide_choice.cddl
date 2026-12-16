@@ -1,0 +1,14 @@
+wide =
+    { f01: uint } / { f02: uint } / { f03: uint } / { f04: uint } / { f05: uint } /
+    { f06: uint } / { f07: uint } / { f08: uint } / { f09: uint } / { f10: uint } /
+    { f11: uint } / { f12: uint } / { f13: uint } / { f14: uint } / { f15: uint } /
+    { f16: uint } / { f17: uint } / { f18: uint } / { f19: uint } / { f20: uint } /
+    { f21: uint } / { f22: uint } / { f23: uint } / { f24: uint } / { f25: uint } /
+    { f26: uint } / { f27: uint } / { f28: uint } / { f29: uint } / { f30: uint } /
+    { f31: uint } / { f32: uint } / { f33: uint } / { f34: uint } / { f35: uint } /
+    { f36: uint } / { f37: uint } / { f38: uint } / { f39: uint } / { f40: uint } /
+    { f41: uint } / { f42: uint } / { f43: uint } / { f44: uint } / { f45: uint } /
+    { f46: uint } / { f47: uint } / { f48: uint } / { f49: uint } / { f50: uint } /
+    { f51: uint } / { f52: uint } / { f53: uint } / { f54: uint } / { f55: uint } /
+    { f56: uint } / { f57: uint } / { f58: uint } / { f59: uint } / { f60: uint } /
+    { f61: uint } / { f62: uint } / { f63: uint } / { f64: uint } / { f65: uint }

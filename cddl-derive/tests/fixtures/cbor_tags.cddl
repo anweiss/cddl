@@ -15,3 +15,9 @@ tagged-record = {
   epoch: time,
   ? optional-link: uri,
 }
+
+undefined-record = { value: undefined }
+
+time-record = { t: time }
+epoch-seconds = time
+aliased-times = { t: epoch-seconds, ? other: epoch-seconds }
