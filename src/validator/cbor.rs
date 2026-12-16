@@ -245,6 +245,36 @@ struct MapEntryCandidates {
   retry_assignment: bool,
 }
 
+#[derive(Clone, Copy, Eq, Hash, PartialEq)]
+enum MapRowDomain {
+  Integer,
+  Text,
+  Bytes,
+  Bool,
+}
+
+impl MapRowDomain {
+  fn from_token(token: Token<'_>) -> Option<Self> {
+    match token {
+      Token::INT | Token::UINT | Token::NINT => Some(Self::Integer),
+      Token::TEXT | Token::TSTR => Some(Self::Text),
+      Token::BYTES | Token::BSTR => Some(Self::Bytes),
+      Token::BOOL => Some(Self::Bool),
+      _ => None,
+    }
+  }
+
+  fn from_value(value: &Value) -> Option<Self> {
+    match value {
+      Value::Integer(_) => Some(Self::Integer),
+      Value::Text(_) => Some(Self::Text),
+      Value::Bytes(_) => Some(Self::Bytes),
+      Value::Bool(_) => Some(Self::Bool),
+      _ => None,
+    }
+  }
+}
+
 #[derive(Eq, Hash, PartialEq)]
 struct NumericTargetIdentity {
   cddl: usize,
@@ -1129,21 +1159,16 @@ impl<'a> CBORValidator<'a> {
       {
         continue;
       }
-      let mut probe = self.new_with_recursion_state(key.clone());
-      probe.state.data_location = key_probe_location(&self.state.data_location, key);
-      if control == ControlOperator::EQ {
-        probe.validate_equality_control::<T>(target, controller)?;
-      } else {
-        probe.validate_map_inequality::<T>(target, controller)?;
-      }
-      if probe.errors.is_empty() {
+      let (matched, incomplete) =
+        self.probe_map_control_key::<T>(key, target, controller, control)?;
+      if matched {
         if single_cut {
           let entry = (index, key.clone(), value.clone());
           self.claim_single_map_entry(Some(entry), false);
           return Ok(());
         }
         candidates.push(index);
-      } else if let Some(reason) = first_map_unwrap_limit(&probe.errors) {
+      } else if let Some(reason) = incomplete {
         self.map_pair_limits.entry(index).or_insert(reason);
       }
     }
@@ -1152,6 +1177,8 @@ impl<'a> CBORValidator<'a> {
         indices: candidates,
         retry_assignment: true,
       });
+    } else if self.claim_held_map_control_key::<T>(target, controller, control)? {
+      return Ok(());
     } else if min != 0 {
       self.add_error(format!(
         "map requires entry key matching {} {} {}",
@@ -1161,6 +1188,74 @@ impl<'a> CBORValidator<'a> {
       self.claim_single_map_entry(None, true);
     }
     Ok(())
+  }
+
+  fn probe_map_control_key<T: std::fmt::Debug + 'static>(
+    &self,
+    key: &Value,
+    target: &Type2<'a>,
+    controller: &Type2<'a>,
+    control: ControlOperator,
+  ) -> std::result::Result<(bool, Option<&'static str>), Error<T>>
+  where
+    cbor::Error<T>: From<cbor::Error<std::io::Error>>,
+  {
+    let mut probe = self.new_with_recursion_state(key.clone());
+    probe.state.data_location = key_probe_location(&self.state.data_location, key);
+    if control == ControlOperator::EQ {
+      probe.validate_equality_control::<T>(target, controller)?;
+    } else {
+      probe.validate_map_inequality::<T>(target, controller)?;
+    }
+    Ok((
+      probe.errors.is_empty(),
+      first_map_unwrap_limit(&probe.errors),
+    ))
+  }
+
+  fn claim_held_map_control_key<T: std::fmt::Debug + 'static>(
+    &mut self,
+    target: &Type2<'a>,
+    controller: &Type2<'a>,
+    control: ControlOperator,
+  ) -> std::result::Result<bool, Error<T>>
+  where
+    cbor::Error<T>: From<cbor::Error<std::io::Error>>,
+  {
+    if self.probing_single_entry_assignment {
+      return Ok(false);
+    }
+    let held: BTreeSet<_> = self
+      .single_entry_claims
+      .iter()
+      .filter(|claim| {
+        claim
+          .entry
+          .as_ref()
+          .is_some_and(|entry| !Self::member_key_has_cut(entry))
+      })
+      .map(|claim| claim.entry_index)
+      .collect();
+    for index in held {
+      let Value::Map(entries) = &self.cbor else {
+        return Ok(false);
+      };
+      let (key, value) = &entries[index];
+      if !matches!(key, Value::Map(_)) {
+        continue;
+      }
+      let (matched, incomplete) =
+        self.probe_map_control_key::<T>(key, target, controller, control)?;
+      self.omitted_map_limit = self.omitted_map_limit.or(incomplete);
+      if matched {
+        let pair = (index, key.clone(), value.clone());
+        if self.release_single_map_entry::<T>(index)? {
+          self.claim_single_map_entry(Some(pair), false);
+          return Ok(true);
+        }
+      }
+    }
+    Ok(false)
   }
 
   /// Claim one map entry for a member-key type that has no repeating
@@ -1270,7 +1365,7 @@ impl<'a> CBORValidator<'a> {
       None => candidate.visit_value_member_key_entry(&required_entry)?,
     }
 
-    let matched = candidate.errors.is_empty() && candidate.single_entry_claims.len() == 1;
+    let matched = candidate.errors.is_empty() && candidate.claimed_map_entries.contains(&0);
     let incomplete = (!matched)
       .then(|| {
         first_map_unwrap_limit(&candidate.errors)
@@ -1686,7 +1781,7 @@ impl<'a> CBORValidator<'a> {
     let Some(index) = entries.iter().position(|(candidate, _)| candidate == key) else {
       return Ok(None);
     };
-    if !self.release_single_map_entry::<T>(entries, index)? {
+    if !self.release_single_map_entry::<T>(index)? {
       return Ok(None);
     }
     Ok(self.find_single_map_entry_matching(entries, |candidate| candidate == key))
@@ -1698,12 +1793,14 @@ impl<'a> CBORValidator<'a> {
   /// pairs.
   fn release_single_map_entry<T: std::fmt::Debug + 'static>(
     &mut self,
-    entries: &[(Value, Value)],
     released: usize,
   ) -> std::result::Result<bool, Error<T>>
   where
     cbor::Error<T>: From<cbor::Error<std::io::Error>>,
   {
+    let Value::Map(entries) = &self.cbor else {
+      return Ok(false);
+    };
     let movable: Vec<usize> = (0..self.single_entry_claims.len())
       .filter(|position| {
         self.single_entry_claims[*position]
@@ -1717,6 +1814,12 @@ impl<'a> CBORValidator<'a> {
       .iter()
       .any(|position| self.single_entry_claims[*position].entry_index == released)
     {
+      return Ok(false);
+    }
+    if self.repeating_map_group && !self.charge_map_reassignment(entries.len()) {
+      self.omitted_map_limit = self
+        .omitted_map_limit
+        .or(Some(self.map_group_limit_reason()));
       return Ok(false);
     }
     let held: BTreeSet<usize> = movable
@@ -2638,7 +2741,7 @@ impl<'a> CBORValidator<'a> {
       self.state.occurrence = prior_occurrence;
       result
     } else {
-      self.visit_map_group_with_occurrence(min, max, |v| v.visit_group(group))
+      self.visit_repeatable_inline_map_group(group, min, max)
     };
     scope.restore(&mut self.state);
     result
@@ -2866,6 +2969,124 @@ impl<'a> CBORValidator<'a> {
       return None;
     };
     self.is_batchable_map_member(entry, params).then_some(entry)
+  }
+
+  fn map_row_domain(&self, item: &Type1<'a>) -> Option<MapRowDomain> {
+    let Type2::Typename {
+      ident,
+      generic_args: None,
+      ..
+    } = &item.type2
+    else {
+      return None;
+    };
+    if item.operator.is_some()
+      || ident.socket.is_some()
+      || evaluation_rule_from_ident(&self.state, ident).is_some()
+      || !type_choice_types_from_ident(self.state.cddl, ident).is_empty()
+    {
+      return None;
+    }
+    MapRowDomain::from_token(lookup_ident(ident.ident))
+  }
+
+  fn visit_repeatable_inline_map_group<T: std::fmt::Debug + 'static>(
+    &mut self,
+    group: &Group<'a>,
+    min: usize,
+    max: Option<usize>,
+  ) -> visitor::Result<Error<T>>
+  where
+    cbor::Error<T>: From<cbor::Error<std::io::Error>>,
+  {
+    if max.is_none() && self.try_batch_disjoint_map_rows::<T>(group, min)? {
+      return Ok(());
+    }
+    self.visit_map_group_with_occurrence(min, max, |validator| validator.visit_group(group))
+  }
+
+  // Prove whole-map coverage for disjoint rows; otherwise retain the
+  // transactional assignment and its diagnostics.
+  fn try_batch_disjoint_map_rows<T: std::fmt::Debug + 'static>(
+    &mut self,
+    group: &Group<'a>,
+    min: usize,
+  ) -> std::result::Result<bool, Error<T>>
+  where
+    cbor::Error<T>: From<cbor::Error<std::io::Error>>,
+  {
+    if self.repeating_map_group
+      || !self.claimed_map_entries.is_empty()
+      || self.state.eval_generic_rule.is_some()
+    {
+      return Ok(false);
+    }
+    let ([choice], Value::Map(pairs)) = (group.group_choices.as_slice(), &self.cbor) else {
+      return Ok(false);
+    };
+    let width = choice.group_entries.len();
+    if width < 2 || !pairs.len().is_multiple_of(width) {
+      return Ok(false);
+    }
+    let count = pairs.len() / width;
+    if count < min.max(1) {
+      return Ok(false);
+    }
+    let mut domains = HashMap::new();
+    for (entry, _) in &choice.group_entries {
+      let Some((domain, key, value)) = self.disjoint_map_row_member(entry) else {
+        return Ok(false);
+      };
+      if domains.insert(domain, (key, value, 0)).is_some() {
+        return Ok(false);
+      }
+    }
+    if !self.charge_map_unwrap_work(pairs.len().saturating_mul(2)) {
+      return Ok(false);
+    }
+    for (key, value) in pairs {
+      let Some((key_type, value_type, matches)) =
+        MapRowDomain::from_value(key).and_then(|domain| domains.get_mut(&domain))
+      else {
+        return Ok(false);
+      };
+      *matches += 1;
+      if *matches > count
+        || !self
+          .probe_choice_key::<T>(key, std::slice::from_ref(*key_type))?
+          .0
+        || !self
+          .map_value_errors::<T>(value_type, key, value)?
+          .is_empty()
+      {
+        return Ok(false);
+      }
+    }
+    self.claimed_map_entries.extend(0..pairs.len());
+    Ok(true)
+  }
+
+  fn disjoint_map_row_member<'g>(
+    &self,
+    entry: &'g GroupEntry<'a>,
+  ) -> Option<(MapRowDomain, &'g Type1<'a>, &'g Type<'a>)> {
+    let GroupEntry::ValueMemberKey { ge, .. } = entry else {
+      return None;
+    };
+    let Some(MemberKey::Type1 {
+      t1, is_cut: false, ..
+    }) = &ge.member_key
+    else {
+      return None;
+    };
+    let [choice] = ge.entry_type.type_choices.as_slice() else {
+      return None;
+    };
+    if ge.occur.is_some() {
+      return None;
+    }
+    self.map_row_domain(&choice.type1)?;
+    Some((self.map_row_domain(t1)?, t1, &ge.entry_type))
   }
 
   fn is_batchable_map_member(
@@ -5202,7 +5423,7 @@ where
 
               if cv.errors.is_empty() {
                 self.object_value = Some(v.clone());
-                self.claimed_map_entries.insert(entry_index);
+                self.claim_single_map_key(entry_index);
                 self.state.data_location = current_location;
                 return Ok(());
               }
@@ -5311,7 +5532,7 @@ where
 
             if cv.errors.is_empty() {
               self.object_value = Some(v.clone());
-              self.claimed_map_entries.insert(entry_index);
+              self.claim_single_map_key(entry_index);
               self.state.data_location = current_location;
               return Ok(());
             }
@@ -6299,7 +6520,7 @@ where
     ) {
       return self.visit_repeating_map_member(member, Some(occurrence));
     }
-    self.visit_map_group_with_occurrence(min, max, |v| v.visit_group(g))
+    self.visit_repeatable_inline_map_group(g, min, max)
   }
 
   fn visit_memberkey(&mut self, mk: &MemberKey<'a>) -> visitor::Result<Error<T>> {

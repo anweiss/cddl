@@ -625,6 +625,38 @@ fn repeating_cbor_rows_batch_named_choice_keys() {
 }
 
 #[test]
+fn repeating_disjoint_cbor_rows_validate_large_maps() {
+  use ciborium::value::Value;
+
+  let mut pairs = Vec::new();
+  for index in 0..350 {
+    pairs.push((Value::Text(index.to_string()), Value::Integer(index.into())));
+    pairs.push((Value::Integer(index.into()), Value::Text(index.to_string())));
+  }
+  let validate = |schema: &str, pairs: &[(Value, Value)]| {
+    let mut bytes = Vec::new();
+    ciborium::into_writer(&Value::Map(pairs.to_vec()), &mut bytes).unwrap();
+    cddl::validate_cbor_from_slice(
+      schema,
+      &bytes,
+      #[cfg(feature = "additional-controls")]
+      None,
+    )
+  };
+  for schema in [
+    "r = { * (tstr => uint, uint => tstr) }",
+    "r = { + ~row }\nrow = { tstr => uint, uint => tstr }",
+  ] {
+    let result = validate(schema, &pairs);
+    assert!(result.is_ok(), "{}: {:?}", schema, result);
+  }
+  let schema = "r = { + ~row }\nrow = { tstr => uint, uint => tstr }";
+  assert!(validate(schema, &pairs[..pairs.len() - 1]).is_err());
+  pairs[0].1 = Value::Bool(true);
+  assert!(validate(schema, &pairs).is_err());
+}
+
+#[test]
 fn repeating_unwrapped_cbor_groups_reassign_non_cut_pairs_independent_of_order() {
   use ciborium::value::Value;
 
@@ -646,6 +678,61 @@ fn repeating_unwrapped_cbor_groups_reassign_non_cut_pairs_independent_of_order()
       assert!(result.is_ok(), "{}: {:?}", schema, result);
       pairs.reverse();
     }
+  }
+}
+
+#[test]
+fn repeating_unwrapped_cbor_groups_can_move_structural_keys() {
+  use ciborium::value::Value;
+
+  let schema = "r = { + ~row }\nrow = { [uint] => int, [0] => int }";
+  let pair = |n: i32| {
+    (
+      Value::Array(vec![Value::Integer(n.into())]),
+      Value::Integer((n + 10).into()),
+    )
+  };
+  for entries in [vec![pair(0), pair(1)], vec![pair(1), pair(0)]] {
+    let mut bytes = Vec::new();
+    ciborium::into_writer(&Value::Map(entries), &mut bytes).unwrap();
+    let result = cddl::validate_cbor_from_slice(
+      schema,
+      &bytes,
+      #[cfg(feature = "additional-controls")]
+      None,
+    );
+    assert!(result.is_ok(), "{:?}", result);
+  }
+}
+
+#[test]
+fn cbor_map_control_cut_can_take_a_movable_claim_before_committing() {
+  use ciborium::value::Value;
+
+  let key = |n: i32| Value::Map(vec![(Value::Text("a".into()), Value::Integer(n.into()))]);
+  for (op, field, valid) in [
+    (".ne", Value::Text("ok".into()), true),
+    (".eq", Value::Text("ok".into()), true),
+    (".ne", Value::Bool(true), false),
+  ] {
+    let n = if op == ".eq" { 1 } else { 2 };
+    let schema = format!("r = {{ any => any, ({{ a: int }} {op} {{ a: 1 }}) ^ => tstr }}");
+    let mut bytes = Vec::new();
+    ciborium::into_writer(
+      &Value::Map(vec![
+        (key(n), field),
+        (Value::Bool(false), Value::Bool(true)),
+      ]),
+      &mut bytes,
+    )
+    .unwrap();
+    let result = cddl::validate_cbor_from_slice(
+      &schema,
+      &bytes,
+      #[cfg(feature = "additional-controls")]
+      None,
+    );
+    assert_eq!(result.is_ok(), valid, "{schema}: {result:?}");
   }
 }
 

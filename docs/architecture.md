@@ -147,7 +147,9 @@ Generic calls distinguish resolved arguments.
 Unbounded single-member non-cut groups with a primitive key matcher or a
 named key choice validate repetitions in one member pass. Bounded repetitions
 and other key matchers keep transactional claims so later members can
-reassign pairs.
+reassign pairs. An unbounded inline or unwrapped row with disjoint primitive
+key domains can also validate in one pass when the rows alone cover the map.
+Other multi-member repetitions keep bounded transactional search.
 CBOR tracks physical pair ownership in an index and charges repeated group
 attempts and batched member passes by the number of pairs before copying or
 scanning the map. Reassignment during a repeated group also charges for
