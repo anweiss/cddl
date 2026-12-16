@@ -208,7 +208,7 @@ dependencies = [
 
 [[package]]
 name = "cddl"
-version = "0.10.7"
+version = "0.10.8"
 dependencies = [
  "abnf_to_pest",
  "base16",
@@ -233,9 +233,11 @@ dependencies = [
  "log",
  "pest",
  "pest_derive",
+ "pest_generator",
  "pest_meta",
  "pest_stack_guard",
  "pest_vm",
+ "proc-macro2",
  "regex",
  "regex-syntax",
  "serde",
@@ -269,6 +271,7 @@ dependencies = [
 name = "cddl-derive-consumer"
 version = "0.0.0"
 dependencies = [
+ "cddl",
  "cddl-codegen-rust",
  "cddl-derive",
  "ciborium",

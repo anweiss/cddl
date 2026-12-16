@@ -366,22 +366,88 @@ mod with_any {
 
 #[test]
 fn buffered_choice_budget_is_shared_by_nested_attempts_and_resets() {
-  use __cddl_tag_helpers::CborChoiceBudget;
-
-  let value = Value::Text("sample".into());
+  use __cddl_tag_helpers_ScopedNested::CborChoiceBudget as NestedBudget;
+  use __cddl_tag_helpers_ScopedT::CborChoiceBudget as OuterBudget;
   {
-    let budget = CborChoiceBudget::enter().unwrap();
-    budget.charge(&value).unwrap();
+    let budget = OuterBudget::enter().unwrap();
+    budget.charge(1).unwrap();
     assert!((0..256).any(|_| {
-      CborChoiceBudget::enter()
-        .and_then(|nested| nested.charge(&value))
+      NestedBudget::enter()
+        .and_then(|nested| nested.charge(1))
         .is_err()
     }));
     assert!(budget.exhausted());
   }
-  let fresh = CborChoiceBudget::enter().unwrap();
-  assert!(fresh.charge(&value).is_ok());
+  let fresh = NestedBudget::enter().unwrap();
+  assert!(fresh.charge(1).is_ok());
   assert!(!fresh.exhausted());
+}
+
+#[test]
+fn byte_choices_preserve_bare_and_tagged_bytes_without_stealing_json_text() {
+  let bytes = Value::Bytes(vec![1, 2]);
+  let tagged = Value::Tag(37, Box::new(bytes.clone()));
+  round_trip::<BareByteChoice>(&bytes);
+  round_trip::<BareByteChoice>(&tagged);
+  round_trip::<BytesOrInt>(&bytes);
+  round_trip::<NestedBytesOrText>(&bytes);
+
+  for original in [serde_json::json!("abc"), serde_json::json!([1, 2])] {
+    let decoded: ExplicitChoice = serde_json::from_value(original.clone()).unwrap();
+    assert_eq!(serde_json::to_value(decoded).unwrap(), original);
+  }
+}
+
+#[test]
+fn optional_fields_distinguish_absence_from_null() {
+  let key = |name: &str| Value::Text(name.into());
+  round_trip::<OptionalRecord>(&Value::Map(vec![]));
+  round_trip::<OptionalRecord>(&Value::Map(vec![
+    (key("k"), Value::Null),
+    (key("data"), Value::Null),
+    (key("inline"), Value::Null),
+  ]));
+  round_trip::<OptionalRecord>(&Value::Map(vec![(key("data"), Value::Bytes(vec![1, 2]))]));
+  round_trip::<OptionalGroupRecord>(&Value::Map(vec![(key("when"), date())]));
+  round_trip::<OptionalGroupRecord>(&Value::Map(vec![
+    (key("k"), Value::Null),
+    (key("when"), date()),
+  ]));
+  for json in [
+    serde_json::json!({}),
+    serde_json::json!({"k":null, "data":null, "inline":null}),
+  ] {
+    let value: OptionalRecord = serde_json::from_value(json.clone()).unwrap();
+    assert_eq!(serde_json::to_value(value).unwrap(), json);
+  }
+  for json in [
+    serde_json::json!({"when":DATE}),
+    serde_json::json!({"when":DATE, "k":null}),
+  ] {
+    let value: OptionalGroupRecord = serde_json::from_value(json.clone()).unwrap();
+    assert_eq!(serde_json::to_value(value).unwrap(), json);
+  }
+}
+
+#[test]
+fn independently_generated_epoch_fields_and_aliases_interoperate() {
+  #[cddl(path = "tests/fixtures/tagged_choices.cddl", rule = "started-at")]
+  struct Start;
+  #[cddl(path = "tests/fixtures/tagged_choices.cddl", rule = "finished-at")]
+  struct Finish;
+  #[cddl(path = "tests/fixtures/tagged_choices.cddl", rule = "instant")]
+  struct Timestamp;
+
+  for at in [
+    Timestamp::Int(-1),
+    Timestamp::Uint(u64::MAX),
+    Timestamp::Float(-0.0),
+  ] {
+    let start = Start { at };
+    let finish = Finish { at: start.at };
+    assert_eq!(finish.at, at);
+    assert_eq!(to_cbor(&finish), to_cbor(&start));
+  }
 }
 
 #[test]

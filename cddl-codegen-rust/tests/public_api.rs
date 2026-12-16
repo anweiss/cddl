@@ -228,7 +228,13 @@ fn deduplicating_choices_preserves_distinct_types_and_literals() {
     r#"u = "a" / tstr .regexp "a" / uint .size 1 / tstr .regexp "b" / uint .size 2 / bstr"#,
   )
   .unwrap();
-  let definition = output.split("}\n").next().unwrap();
+  let definition = output
+    .split_once("pub enum U {")
+    .unwrap()
+    .1
+    .split("}\n")
+    .next()
+    .unwrap();
   for variant in ["A,", "Tstr(String),", "Uint(u64),", "Bstr(Vec<u8>),"] {
     assert_eq!(definition.matches(variant).count(), 1, "{output}");
   }

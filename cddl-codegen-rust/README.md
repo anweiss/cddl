@@ -110,11 +110,14 @@ result to `OUT_DIR` for `include!`. It is responsible for file I/O and emitting
 The crate compiling the **generated Rust** needs `serde` with its `derive`
 feature in `[dependencies]`. Depending on the schema, it also needs
 `serde_with` with `macros` for byte strings and container encoding adapters,
-`ciborium` for CBOR tags, choices with anonymous map alternatives, and
-integer-keyed optional groups or group choices, and `serde_json` for the
-default `any` representation. The generated CBOR paths require `ciborium`
-at compile time even if the application only uses JSON. These must not be
-only build dependencies. Custom type paths must resolve in the generated
+`ciborium` for CBOR tags, wire-preserving choices, and integer-keyed optional
+groups or group choices, and `serde_json` for the default `any` representation.
+Epoch timestamps and wire-preserving choices also need
+`cddl = { version = "0.10.8", default-features = false, features = ["codegen-runtime"] }`
+to share `cddl::codegen::Epoch` and the decoding budget across generated types.
+When testing against the workspace before release, use a path dependency on
+its `cddl` crate instead. These belong in `[dependencies]`, even if the
+application only uses JSON. Custom type paths must resolve in the generated
 code's module.
 
 The library preserves the macros' existing mappings and limitations; it does

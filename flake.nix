@@ -36,7 +36,7 @@
         packages.default = pkgs.rustPlatform.buildRustPackage {
           inherit nativeBuildInputs buildInputs;
           pname = "cddl";
-          version = "0.10.7";
+          version = "0.10.8";
 
           src = ./.;
 

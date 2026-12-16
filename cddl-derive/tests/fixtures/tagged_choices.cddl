@@ -11,6 +11,9 @@ range-group = ( ? "start": tdate )
 date-alias = tdate
 mixed = "never" / date-alias / uri
 explicit-choice = #6.37(bstr) / tstr
+bare-byte-choice = #6.37(bstr) / bstr
+bytes-or-int = bstr / int
+nested-bytes-or-text = bytes-or-int / tstr
 text-or-tagged = tdate / tstr
 
 inner = tdate / uri
@@ -58,3 +61,10 @@ numeric-record = { v: float, key: tstr } / { v: uint, key: tstr }
 float-pair = [float, tdate]
 uint-pair = [uint, tdate]
 numeric-pair = float-pair / uint-pair
+
+maybe-uint = uint / null
+maybe-bytes = bstr / null
+optional-record = { ? k: maybe-uint, ? data: maybe-bytes, ? inline: (bstr / null) } / int
+optional-group-record = { ? k: maybe-uint, (when: tdate // start: tdate) }
+started-at = { at: time }
+finished-at = { at: time }

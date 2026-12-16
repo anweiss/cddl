@@ -229,13 +229,22 @@ impl Encoding {
     }
   }
 
-  fn spec(&self, tag_mod: &str) -> String {
-    self.spec_with_default(tag_mod, "_")
+  fn has_bytes(&self) -> bool {
+    match self {
+      Self::Bytes => true,
+      Self::ExplicitTag(_, inner) => inner.as_deref().is_some_and(Self::has_bytes),
+      Self::Container(_, args) => args.iter().flatten().any(Self::has_bytes),
+      Self::Tag(_) => false,
+    }
   }
 
   fn spec_with_default(&self, tag_mod: &str, default: &str) -> String {
+    self.spec_with_bytes(tag_mod, default, "serde_with::Bytes")
+  }
+
+  fn spec_with_bytes(&self, tag_mod: &str, default: &str, bytes: &str) -> String {
     match self {
-      Self::Bytes => "serde_with::Bytes".into(),
+      Self::Bytes => bytes.into(),
       Self::Tag(tag) => format!("{}::{}::Adapter", tag_mod, tag.ident),
       Self::ExplicitTag(tag, inner) => format!(
         "{}::Tagged<{}, {}>",
@@ -243,7 +252,7 @@ impl Encoding {
         tag,
         inner.as_ref().map_or_else(
           || "serde_with::Same".into(),
-          |e| e.spec_with_default(tag_mod, default)
+          |e| e.spec_with_bytes(tag_mod, default, bytes)
         )
       ),
       Self::Container(base, args) => {
@@ -252,7 +261,7 @@ impl Encoding {
           .map(|arg| {
             arg
               .as_ref()
-              .map(|e| e.spec_with_default(tag_mod, default))
+              .map(|e| e.spec_with_bytes(tag_mod, default, bytes))
               .unwrap_or_else(|| default.into())
           })
           .collect::<Vec<_>>()
@@ -426,7 +435,7 @@ fn apply_variant_encodings(
     let Some(ty) = &original.inner_type else {
       continue;
     };
-    variant.encoding = alias_encoding(ty, aliases, &mut Vec::new())?.filter(Encoding::has_tag);
+    variant.encoding = alias_encoding(ty, aliases, &mut Vec::new())?;
     collect_wire_tags(
       ty,
       aliases,
@@ -495,15 +504,31 @@ fn type_tokens(ty: &str) -> impl Iterator<Item = &str> {
   ty.split(|c: char| !c.is_alphanumeric() && c != '_' && c != ':' && c != '#')
 }
 
+fn has_wire_payload(def: &RustTypeDef) -> bool {
+  fn has_bytes(ty: &str) -> bool {
+    ty.match_indices("Vec<u8>").any(|(index, _)| {
+      !ty[..index]
+        .chars()
+        .next_back()
+        .is_some_and(|c| c.is_alphanumeric() || c == '_' || c == ':')
+    })
+  }
+  match def {
+    RustTypeDef::TypeAlias { target, .. } => has_bytes(target),
+    RustTypeDef::Struct { fields, .. } => fields.iter().any(|field| has_bytes(&field.rust_type)),
+    RustTypeDef::Enum { variants, .. } => variants.iter().any(|variant| {
+      variant.inline_payload || variant.inner_type.as_deref().is_some_and(has_bytes)
+    }),
+  }
+}
+
 fn mark_wire_choices(defs: &mut [RustTypeDef], metadata: &[RustTypeDef], opts: &CodegenOptions) {
   let mut wire_sensitive = BTreeSet::new();
   let mut dependents: BTreeMap<_, Vec<_>> = BTreeMap::new();
   let mut pending = Vec::new();
   for def in metadata {
     let name = def_name(def);
-    if matches!(def, RustTypeDef::Enum { variants, .. } if variants.iter().any(|v| v.inline_payload))
-      && wire_sensitive.insert(name)
-    {
+    if has_wire_payload(def) && wire_sensitive.insert(name) {
       pending.push(name);
     }
     for ty in referenced_fundamental_aliases(std::slice::from_ref(def)) {
@@ -1221,17 +1246,13 @@ fn render_single_type(
   let group_mod = format!("__cddl_groups_{}", exact_name);
   let mut scoped_defs = group_helpers.to_vec();
   scoped_defs.push(matching.clone());
-  let tags = collect_tags(&scoped_defs);
   let used = referenced_fundamental_aliases(&scoped_defs);
   render_tag_helpers(
     output,
     tag_mod,
-    &tags,
-    needs_tag_adapters(&scoped_defs),
-    needs_explicit_tags(&scoped_defs),
+    &scoped_defs,
     used.contains(&format!("{tag_mod}::Epoch"))
       || (opts.fundamental_aliases && used.contains(&format!("__cddl_prelude_{exact_name}::Time"))),
-    has_buffered_cbor_choices(&scoped_defs),
   )?;
   match matching {
     RustTypeDef::Struct {
@@ -3023,13 +3044,21 @@ const EPOCH_TYPE: &str = "__cddl_tag_helpers::Epoch";
 fn render_tag_helpers(
   output: &mut String,
   mod_name: &str,
-  tags: &[TaggedPrelude],
-  adapters: bool,
-  explicit_tags: bool,
+  defs: &[RustTypeDef],
   epoch: bool,
-  buffered_choices: bool,
 ) -> Result<(), CodegenError> {
-  if tags.is_empty() && !explicit_tags && !epoch && !buffered_choices {
+  let tags = collect_tags(defs);
+  let adapters = needs_tag_adapters(defs);
+  let explicit_tags = needs_explicit_tags(defs);
+  let buffered_choices = has_buffered_cbor_choices(defs);
+  let (plain_presence, encoded_presence) = optional_field_helpers(defs);
+  if tags.is_empty()
+    && !explicit_tags
+    && !epoch
+    && !buffered_choices
+    && !plain_presence
+    && !encoded_presence
+  {
     return Ok(());
   }
 
@@ -3040,45 +3069,11 @@ fn render_tag_helpers(
   if buffered_choices {
     render_cbor_choice_budget(output);
   }
+  render_choice_byte_adapter(output, defs);
   if epoch || tags.iter().any(|tag| tag.ident == "time") {
-    output.push_str(
-      r#"
-    /// Seconds since the Unix epoch, retaining the integer or float wire type.
-    #[derive(Clone, Copy, Debug, serde::Serialize, serde::Deserialize)]
-    #[serde(untagged)]
-    pub enum Epoch {
-        Int(i64),
-        Uint(u64),
-        Float(f64),
-    }
-    impl Epoch {
-        fn key(self) -> (u8, u64) {
-            match self {
-                Self::Int(value) if value < 0 => (0, value as u64),
-                Self::Int(value) => (1, value as u64),
-                Self::Uint(value) => (1, value),
-                Self::Float(value) => (2, value.to_bits()),
-            }
-        }
-    }
-    impl PartialEq for Epoch {
-        fn eq(&self, other: &Self) -> bool { self.key() == other.key() }
-    }
-    impl Eq for Epoch {}
-    impl std::hash::Hash for Epoch {
-        fn hash<H: std::hash::Hasher>(&self, state: &mut H) {
-            std::hash::Hash::hash(&self.key(), state)
-        }
-    }
-    impl From<i64> for Epoch {
-        fn from(value: i64) -> Self { Self::Int(value) }
-    }
-    impl From<f64> for Epoch {
-        fn from(value: f64) -> Self { Self::Float(value) }
-    }
-"#,
-    );
+    writeln!(output, "    pub use ::cddl::codegen::Epoch;")?;
   }
+  render_optional_field_helpers(output, plain_presence, encoded_presence);
   if explicit_tags {
     render_explicit_tag_wrapper(output);
   }
@@ -3086,13 +3081,7 @@ fn render_tag_helpers(
   fn render_cbor_choice_budget(output: &mut String) {
     output.push_str(
       r#"
-      const CBOR_CHOICE_LIMIT: &str = "CBOR choice decoding limit exceeded";
-      std::thread_local! {
-          static CBOR_CHOICES: std::cell::Cell<(usize, usize, bool)> =
-              const { std::cell::Cell::new((0, 0, false)) };
-      }
-
-      pub(super) struct CborChoiceBudget;
+      pub(super) use ::cddl::codegen::CborChoiceBudget;
 
       #[derive(PartialEq, Eq, PartialOrd, Ord)]
       enum ChoiceWire<'a> {
@@ -3148,51 +3137,7 @@ fn render_tag_helpers(
           }
       }
 
-      impl CborChoiceBudget {
-          pub(super) fn enter() -> Result<Self, &'static str> {
-              CBOR_CHOICES.with(|state| {
-                  let (depth, remaining, exceeded) = state.get();
-                  if depth >= 64 || (depth > 0 && remaining == 0) {
-                      state.set((depth, remaining, true));
-                      return Err(CBOR_CHOICE_LIMIT);
-                  }
-                  state.set((depth + 1, remaining, exceeded));
-                  Ok(Self)
-              })
-          }
-
-          pub(super) fn charge(&self, value: &ciborium::Value) -> Result<(), &'static str> {
-              let weight = cbor_weight(value);
-              CBOR_CHOICES.with(|state| {
-                  let (depth, remaining, exceeded) = state.get();
-                  if depth == 1 {
-                      // Bound repeat visits by the size of the original buffered value.
-                      state.set((depth, weight.saturating_mul(32), exceeded));
-                  } else if let Some(remaining) = remaining.checked_sub(weight) {
-                      state.set((depth, remaining, exceeded));
-                  } else {
-                      state.set((depth, 0, true));
-                      return Err(CBOR_CHOICE_LIMIT);
-                  }
-                  Ok(())
-              })
-          }
-
-          pub(super) fn exhausted(&self) -> bool {
-              CBOR_CHOICES.with(|state| state.get().2)
-          }
-      }
-
-      impl Drop for CborChoiceBudget {
-          fn drop(&mut self) {
-              CBOR_CHOICES.with(|state| {
-                  let (depth, remaining, exceeded) = state.get();
-                  state.set(if depth == 1 { (0, 0, false) } else { (depth - 1, remaining, exceeded) });
-              });
-          }
-      }
-
-      fn cbor_weight(value: &ciborium::Value) -> usize {
+      pub(super) fn cbor_weight(value: &ciborium::Value) -> usize {
           let mut pending = vec![value];
           let mut weight = 0usize;
           while let Some(value) = pending.pop() {
@@ -3217,13 +3162,35 @@ fn render_tag_helpers(
   }
 
   for t in tags {
-    render_tag_module(output, *t, adapters)?;
-    render_optional_tag_module(output, *t)?;
+    render_tag_module(output, t, adapters)?;
+    render_optional_tag_module(output, t)?;
   }
 
   writeln!(output, "}}")?;
   writeln!(output)?;
   Ok(())
+}
+
+fn render_choice_byte_adapter(output: &mut String, defs: &[RustTypeDef]) {
+  if defs.iter().any(|def| {
+    matches!(def, RustTypeDef::Enum { variants, .. }
+      if variants.iter().filter_map(|variant| variant.encoding.as_ref()).any(Encoding::has_bytes))
+  }) {
+    output.push_str(
+      r#"
+    pub(super) struct ChoiceBytes;
+    impl<'de> serde_with::DeserializeAs<'de, Vec<u8>> for ChoiceBytes {
+        fn deserialize_as<D: serde::Deserializer<'de>>(d: D) -> Result<Vec<u8>, D::Error> {
+            if d.is_human_readable() {
+                serde::Deserialize::deserialize(d)
+            } else {
+                <serde_with::Bytes as serde_with::DeserializeAs<'de, Vec<u8>>>::deserialize_as(d)
+            }
+        }
+    }
+"#,
+    );
+  }
 }
 
 fn render_explicit_tag_wrapper(output: &mut String) {
@@ -3289,8 +3256,6 @@ fn render_tag_module(
 }
 
 fn render_epoch_tag_module(output: &mut String, optional: bool) {
-  // An alias emitted by a separate single-rule invocation can refer to its
-  // own Epoch type; use the field's actual type instead of a scoped Epoch.
   output.push_str(if optional {
     r#"
         use serde::{Deserialize, Deserializer, Serializer};
@@ -3549,15 +3514,11 @@ fn render_type_defs(defs: &[RustTypeDef], opts: &CodegenOptions) -> Result<Strin
   let mut output = String::new();
   let key_aliases = known_type_aliases(defs);
 
-  let tags = collect_tags(defs);
   render_tag_helpers(
     &mut output,
     TAG_HELPER_MOD,
-    &tags,
-    needs_tag_adapters(defs),
-    needs_explicit_tags(defs),
+    defs,
     referenced_fundamental_aliases(defs).contains(EPOCH_TYPE),
-    has_buffered_cbor_choices(defs),
   )?;
 
   for (idx, def) in defs.iter().enumerate() {
@@ -4020,7 +3981,7 @@ fn render_buffered_group_field_init(
         value
       };
       writeln!(output, "            {}: {value},", field.name)?;
-    } else if field.is_optional && !numeric {
+    } else if field.is_optional && !numeric && !uses_field_presence(field) {
       writeln!(
         output,
         "            {}: __f{i}.unwrap_or_default(),",
@@ -4121,7 +4082,7 @@ fn render_buffered_group_routes(
         "                Some({i}) => __f{i}.push((key, value)),"
       )?;
     } else {
-      let payload = if text_optionals && field.is_optional {
+      let payload = if text_optionals && field.is_optional && !uses_field_presence(field) {
         format!("value.deserialized::<Option<__CddlValue{i}>>().map_err(__CddlD::Error::custom)?.map(|v| v.0)")
       } else {
         format!("value.deserialized::<__CddlValue{i}>().map_err(__CddlD::Error::custom)?.0")
@@ -4657,6 +4618,59 @@ fn wrap_field_type(field: &RustField, ty: String) -> String {
   }
 }
 
+fn uses_field_presence(field: &RustField) -> bool {
+  field.is_optional
+    && field.tag.is_none()
+    && !field.flatten
+    && !field.flatten_group
+    && !field.flatten_object
+}
+
+fn optional_field_helpers(defs: &[RustTypeDef]) -> (bool, bool) {
+  let mut plain = false;
+  let mut encoded = false;
+  for def in defs {
+    if let RustTypeDef::Struct { fields, .. } = def {
+      for field in fields
+        .iter()
+        .filter(|field| uses_field_presence(field) && field.integer_key.is_none())
+      {
+        if field_encoding_spec(field, "").is_some() {
+          encoded = true;
+        } else {
+          plain = true;
+        }
+      }
+    }
+  }
+  (plain, encoded)
+}
+
+fn render_optional_field_helpers(output: &mut String, plain: bool, encoded: bool) {
+  if plain {
+    output.push_str(
+      r#"
+    #[allow(dead_code)]
+    pub(super) fn present<'de, D: serde::Deserializer<'de>, T: serde::Deserialize<'de>>(
+        d: D,
+    ) -> Result<Option<T>, D::Error> {
+        T::deserialize(d).map(Some)
+    }
+"#,
+    );
+  }
+  if encoded {
+    output.push_str(r#"
+    pub(super) struct Present<A>(std::marker::PhantomData<A>);
+    impl<'de, T, A: serde_with::DeserializeAs<'de, T>> serde_with::DeserializeAs<'de, Option<T>> for Present<A> {
+        fn deserialize_as<D: serde::Deserializer<'de>>(d: D) -> Result<Option<T>, D::Error> {
+            A::deserialize_as(d).map(Some)
+        }
+    }
+"#);
+  }
+}
+
 fn render_struct_field(
   output: &mut String,
   field: &RustField,
@@ -4671,7 +4685,9 @@ fn render_struct_field(
   if field.flatten || field.flatten_group || field.flatten_object {
     writeln!(output, "    #[serde(flatten)]")?;
   }
-  if let Some(spec) = spec {
+  if uses_field_presence(field) {
+    render_field_presence_attributes(output, field, spec, tag_mod)?;
+  } else if let Some(spec) = spec {
     let spec = wrap_field_type(field, spec);
     writeln!(output, "    #[serde_as(as = \"{}\")]", spec)?;
   }
@@ -4700,6 +4716,32 @@ fn render_struct_field(
   }
   let field_type = wrap_field_type(field, field.rust_type.clone());
   writeln!(output, "    pub {}: {},", field.name, field_type)?;
+  Ok(())
+}
+
+fn render_field_presence_attributes(
+  output: &mut String,
+  field: &RustField,
+  spec: Option<String>,
+  tag_mod: &str,
+) -> Result<(), CodegenError> {
+  if let Some(spec) = spec {
+    let serial = wrap_field_type(field, spec.clone());
+    let mut value = field.clone();
+    value.is_optional = false;
+    let payload = wrap_field_type(&value, spec);
+    writeln!(output, "    #[serde(default)]")?;
+    writeln!(
+      output,
+      "    #[serde_as(serialize_as = {serial:?}, deserialize_as = {:?}, no_default)]",
+      format!("{tag_mod}::Present<{payload}>")
+    )?;
+  } else {
+    writeln!(
+      output,
+      "    #[serde(default, deserialize_with = \"{tag_mod}::present\")]"
+    )?;
+  }
   Ok(())
 }
 
@@ -4811,7 +4853,11 @@ fn render_enum(
   if string_enum {
     return render_string_enum(output, name, variants, doc, opts);
   }
-  if preserve_wire || variants.iter().any(is_string_literal_variant) {
+  if preserve_wire
+    || variants
+      .iter()
+      .any(|variant| is_string_literal_variant(variant) || plain_unit_payload(variant))
+  {
     return render_mixed_enum(
       output,
       name,
@@ -4876,7 +4922,7 @@ fn render_cbor_choice_body(
     "        if !d.is_human_readable() {{
             let budget = {tag_mod}::CborChoiceBudget::enter().map_err(serde::de::Error::custom)?;
             let value = <ciborium::Value as serde::Deserialize>::deserialize(d)?;
-            budget.charge(&value).map_err(serde::de::Error::custom)?;"
+            budget.charge({tag_mod}::cbor_weight(&value)).map_err(serde::de::Error::custom)?;"
   )?;
   if ordered
     .iter()
@@ -5024,6 +5070,10 @@ fn render_untagged_variants(
 
 fn is_string_literal_variant(variant: &RustEnumVariant) -> bool {
   variant.inner_type.is_none() && variant.rename.is_some()
+}
+
+fn plain_unit_payload(variant: &RustEnumVariant) -> bool {
+  variant.inner_type.as_deref() == Some("()") && variant.encoding.is_none() && !variant.is_boxed
 }
 
 fn enum_key_derives(
@@ -5238,6 +5288,19 @@ fn render_mixed_choice_proxy(
   if has_literals {
     render_mixed_literal_helper(output, variants)?;
   }
+  if variants.iter().any(plain_unit_payload) {
+    output.push_str(
+      r#"
+        fn __cddl_unit<'de, D: serde::Deserializer<'de>>(d: D) -> Result<(), D::Error> {
+            // Buffered CBOR null can be represented as an absent option rather than unit.
+            match <Option<serde::de::IgnoredAny> as serde::Deserialize>::deserialize(d)? {
+                None => Ok(()),
+                Some(_) => Err(serde::de::Error::custom("expected CDDL null")),
+            }
+        }
+"#,
+    );
+  }
   writeln!(output, "        #[derive(serde::Deserialize)]\n        #[serde(untagged)]\n        enum __CddlChoice {{")?;
   if has_literals {
     writeln!(output, "            Literals(__CddlLiterals),")?;
@@ -5251,6 +5314,10 @@ fn render_mixed_choice_proxy(
       Some(_) if variant.encoding.is_some() => {
         writeln!(output, "            V{i}(__CddlEncoded{i}),")?
       }
+      Some(_) if plain_unit_payload(variant) => writeln!(
+        output,
+        "            V{i}(#[serde(deserialize_with = \"__cddl_unit\")] ()),"
+      )?,
       Some(inner) => writeln!(output, "            V{}({}),", i, inner)?,
       None => writeln!(output, "            V{},", i)?,
     }
@@ -5286,8 +5353,8 @@ fn render_choice_encoding_wrappers(
       )?,
       other => writeln!(
         output,
-        "            #[serde_as(as = {:?}, no_default)]",
-        other.spec(tag_mod)
+        "            #[serde_as(deserialize_as = {:?}, no_default)]",
+        other.spec_with_bytes(tag_mod, "_", &format!("{tag_mod}::ChoiceBytes"))
       )?,
     }
     writeln!(output, "            {inner},\n        );")?;

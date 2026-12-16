@@ -121,7 +121,7 @@
 //! or using Docker:
 //!
 //! ```sh
-//! docker run -i --rm -v $PWD:/data -w /data ghcr.io/anweiss/cddl-cli:0.10.7 validate --cddl reputon.cddl --stdin < reputon.json
+//! docker run -i --rm -v $PWD:/data -w /data ghcr.io/anweiss/cddl-cli:0.10.8 validate --cddl reputon.cddl --stdin < reputon.json
 //! ```
 //!
 //! ## Website
@@ -317,7 +317,7 @@
 //!
 //! ```toml
 //! [dependencies]
-//! cddl = "0.10.7"
+//! cddl = "0.10.8"
 //! ```
 //!
 //! ### Feature flags
@@ -681,6 +681,8 @@ extern crate base64_url;
 
 /// Abstract syntax tree representing a CDDL definition
 pub mod ast;
+#[cfg(feature = "codegen-runtime")]
+pub mod codegen;
 /// Static error messages
 #[allow(missing_docs)]
 pub mod error;

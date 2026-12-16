@@ -104,7 +104,7 @@
 //! | `bool`, `true`, `false` | `bool` |
 //! | `uint`, `unsigned` | `u64` |
 //! | `int`, `integer`, `nint` | `i64` |
-//! | `time` | generated `Epoch` enum preserving integer and floating-point values; `i64` and `f64` convert via `.into()` |
+//! | `time` | `cddl::codegen::Epoch`, shared across invocations; use `.into()` for `i64` or `f64` and `Epoch::Uint` for `u64` |
 //! | `float16`, `float32`, `float64`, `float16-32`, `float32-64`, `float`, `number` | `f64` |
 //! | `tstr`, `text`, `tdate`, `uri`, `b64url`, `b64legacy`, `regexp` | `String` |
 //! | `bstr`, `bytes`, `biguint`, `bignint`, `bigint` | `Vec<u8>` |
@@ -182,10 +182,11 @@
 //! serde_with = { version = "3", features = ["macros"] }
 //! ciborium = "0.2"
 //! serde_json = "1"
+//! cddl = { version = "0.10.8", default-features = false, features = ["codegen-runtime"] }
 //! ```
 //!
 //! Keep the dependency names shown here: generated paths refer to `serde`,
-//! `serde_with`, `ciborium`, and `serde_json` directly. A custom `any_type` or
+//! `serde_with`, `ciborium`, `serde_json`, and `cddl` directly. A custom `any_type` or
 //! `substitute` path also requires its defining crate to be available to the
 //! consumer. You can omit schema-specific dependencies using the table below.
 //!
@@ -195,8 +196,9 @@
 //! | CDDL construct | Generated as | Extra dependency |
 //! |---|---|---|
 //! | `bstr` / `bytes` | `Vec<u8>` annotated with `#[serde_as(as = "serde_with::Bytes")]` | `serde_with` (feature `macros`) |
-//! | `tdate`, `time`, `uri`, `b64url`, `b64legacy`, `regexp` | the inner type plus a CBOR tag serde helper | `ciborium` |
-//! | Choices with anonymous map alternatives | typed map payloads and CBOR choice buffering | `ciborium` |
+//! | `tdate`, `uri`, `b64url`, `b64legacy`, `regexp` | the inner type plus a CBOR tag serde helper | `ciborium` |
+//! | `time` | shared `Epoch` and a CBOR tag serde helper | `ciborium`, `cddl` (feature `codegen-runtime`) |
+//! | Choices preserving CBOR bytes, tags, raw `ciborium::Value`, or anonymous maps | CBOR choice buffering | `ciborium`, `cddl` (feature `codegen-runtime`) |
 //! | Optional groups or group choices with integer literal keys | routed CBOR map entries preserving integer keys | `ciborium` |
 //! | `any` | `serde_json::Value` | `serde_json` |
 //!
