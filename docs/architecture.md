@@ -146,7 +146,8 @@ validate repetitions in one member pass. Bounded or structural-key repetitions
 keep transactional claims so later members can reassign pairs.
 CBOR tracks physical pair ownership in an index and charges repeated group
 attempts and batched member passes by the number of pairs before copying or
-scanning the map. Rollback does not refund that work.
+scanning the map. Reassignment during a repeated group also charges for
+the claim graph. Rollback does not refund that work.
 An optional attempt cut short by an unwrap limit can be omitted if the
 remaining members cover the map. If no alternative can establish a result, `MapUnwrapLimit`
 reports the incomplete search separately from a schema mismatch. A limited
@@ -158,7 +159,8 @@ Map key type choices match each key independently: `{ * (int / tstr) => any }`
 accepts mixed integer and text keys in CBOR. Named choices and constraints on
 their alternatives are also checked. Such a member claims a key/value pair only
 when the value also matches, so a failing pair stays available to later
-members; with a cut (`^`), a matching key whose value fails rejects the map.
+members. With a cut (`^`), a matching key whose value fails rejects that group
+alternative; a later member of the same alternative cannot claim the pair.
 Occurrence bounds count matching pairs across all alternatives, not separately
 for each alternative. A key named by a rule, including an alias chain or a
 generic instantiation (`* k => any` with `k = int`), matches the same keys as

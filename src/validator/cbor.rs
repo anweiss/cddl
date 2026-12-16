@@ -1862,10 +1862,16 @@ impl<'a> CBORValidator<'a> {
     let Value::Map(entries) = &self.cbor else {
       return Ok(false);
     };
-    for index in 0..entries.len() {
-      if !self.claimed_map_entries.contains(&index)
-        && self.reassign_choice_key_pair::<T>(index, entry)?
-      {
+    let pairs = entries.len();
+    for index in 0..pairs {
+      if self.claimed_map_entries.contains(&index) {
+        continue;
+      }
+      if self.repeating_map_group && !self.charge_map_reassignment(pairs) {
+        self.omitted_map_limit = self.omitted_map_limit.or(Some(MAP_UNWRAP_TRAVERSAL_ERROR));
+        return Ok(false);
+      }
+      if self.reassign_choice_key_pair::<T>(index, entry)? {
         return Ok(true);
       }
     }
@@ -2635,6 +2641,12 @@ impl<'a> CBORValidator<'a> {
     false
   }
 
+  fn charge_map_reassignment(&self, pairs: usize) -> bool {
+    // Include a map copy and the augmenting-path search over the claim graph.
+    let claims = self.single_entry_claims.len().saturating_add(1);
+    self.charge_map_unwrap_work(pairs.saturating_add(claims.saturating_pow(3)))
+  }
+
   fn record_unwrap_diagnostic(&mut self, reason: &'static str, blocking: bool) {
     if let Some(search) = &self.map_unwrap_choices {
       search
@@ -2914,7 +2926,7 @@ impl<'a> CBORValidator<'a> {
       member,
       MapEntryCandidates {
         indices,
-        retry_assignment: false,
+        retry_assignment: true,
       },
       self.state.data_location.clone(),
     );

@@ -532,6 +532,43 @@ fn repeating_unwrapped_cbor_rows_match_each_composite_key_value_pair() {
 }
 
 #[test]
+fn repeating_unwrapped_cbor_groups_reassign_non_cut_pairs_independent_of_order() {
+  use ciborium::value::Value;
+
+  for occurrence in ["+", "1*2"] {
+    let schema = format!("r = {{ {occurrence} ~row }}\nrow = {{ any => int, tstr => int }}");
+    let mut pairs = vec![
+      (Value::Text("a".into()), Value::Integer(1.into())),
+      (Value::Integer(0.into()), Value::Integer(2.into())),
+    ];
+    for _ in 0..2 {
+      let mut bytes = Vec::new();
+      ciborium::into_writer(&Value::Map(pairs.clone()), &mut bytes).unwrap();
+      let result = cddl::validate_cbor_from_slice(
+        &schema,
+        &bytes,
+        #[cfg(feature = "additional-controls")]
+        None,
+      );
+      assert!(result.is_ok(), "{}: {:?}", schema, result);
+      pairs.reverse();
+    }
+  }
+}
+
+#[test]
+fn unwrapped_map_cut_is_local_to_its_group_alternative() {
+  let rules = "r = { ~row }\nrow = ";
+  for (body, valid) in [
+    (r#"{ ? ("a" / "b") ^ => uint, * tstr => tstr }"#, false),
+    (r#"{ ? ("a" / "b") => uint, * tstr => tstr }"#, true),
+    (r#"{ ("a" / "b") ^ => uint // * tstr => tstr }"#, true),
+  ] {
+    check(&format!("{rules}{body}"), r#"{"a":"text"}"#, valid);
+  }
+}
+
+#[test]
 fn unwrap_resolves_named_type_extensions() {
   for schema in [
     "r = { ~m }\nm = { a: tstr }\nm /= {}",
