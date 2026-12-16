@@ -854,8 +854,8 @@ impl MapUnwrapDiagnostics {
     }
   }
 
-  fn charge_visit(&mut self) -> bool {
-    let Some(remaining) = self.remaining.checked_sub(1) else {
+  fn charge(&mut self, work: usize) -> bool {
+    let Some(remaining) = self.remaining.checked_sub(work) else {
       return false;
     };
     self.remaining = remaining;
@@ -3909,18 +3909,18 @@ mod tests {
       remaining: 1,
       ..MapUnwrapDiagnostics::default()
     };
-    assert!(search.charge_visit());
+    assert!(search.charge(1));
     search.record(MAP_UNWRAP_DEPTH_ERROR, true);
     search.omit_optional_attempt(None);
     assert_eq!(search.blocked, None);
     assert_eq!(search.partial, Some(MAP_UNWRAP_DEPTH_ERROR));
 
-    assert!(!search.charge_visit());
+    assert!(!search.charge(1));
     search.record(MAP_UNWRAP_TRAVERSAL_ERROR, true);
     search.fail_attempt();
     assert_eq!(search.failed, Some(MAP_UNWRAP_TRAVERSAL_ERROR));
     assert_eq!((search.blocked, search.partial), (None, None));
-    assert!(!search.charge_visit());
+    assert!(!search.charge(1));
   }
 
   #[cfg(any(feature = "json", feature = "cbor"))]

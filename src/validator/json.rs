@@ -1907,7 +1907,7 @@ impl<'a> JSONValidator<'a> {
         .lock()
         .expect("map choice search lock")
         .unwrap_diagnostics
-        .charge_visit()
+        .charge(1)
     }) {
       self.record_unwrap_diagnostic(MAP_UNWRAP_TRAVERSAL_ERROR, min != 0);
       return Ok(());

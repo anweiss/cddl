@@ -142,6 +142,9 @@ uncached expansion uses the shared validation allowance, even after eviction
 of a previously expanded operand. CBOR generic group calls share the named
 rule depth limit and distinguish resolved arguments and claimed-pair progress.
 Single-member non-cut unwraps validate repetitions in one member pass.
+CBOR tracks physical pair ownership in an index and charges repeated group
+attempts and batched member passes by the number of pairs before copying or
+scanning the map. Rollback does not refund that work.
 An optional attempt cut short by an unwrap limit can be omitted if the
 remaining members cover the map. If no alternative can establish a result, `MapUnwrapLimit`
 reports the incomplete search separately from a schema mismatch. A limited
