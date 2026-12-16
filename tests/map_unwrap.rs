@@ -82,6 +82,11 @@ fn map_inequality_inverts_the_complete_controller_match() {
   check(schema, r#"{"a":2}"#, true);
   check(schema, r#"{"a":"wrong"}"#, false);
   check(schema, "true", false);
+  check(
+    "r = { a: int, b: int } .ne { * tstr => int }",
+    r#"{"a":1,"b":2}"#,
+    false,
+  );
 }
 
 #[test]
@@ -99,6 +104,14 @@ fn cbor_map_inequality_matches_individual_keys_and_claims_their_values() {
     (
       "any => tstr, ({ a: int } .ne { a: 1 }) => tstr",
       vec![(key(2), text("ok")), (Value::Bool(false), text("other"))],
+      true,
+    ),
+    (
+      "(any / int) => tstr, ({ a: int } .ne { a: 1 }) => tstr",
+      vec![
+        (key(2), text("ok")),
+        (Value::Integer(0.into()), text("other")),
+      ],
       true,
     ),
     (
@@ -193,6 +206,17 @@ fn nested_unwraps_supply_map_alternatives() {
     check(&schema, r#"{"c":1}"#, true);
     check(&schema, r#"{"c":"not an integer"}"#, false);
   }
+}
+
+#[test]
+fn unresolved_unwrap_only_rejects_its_own_alternative() {
+  let rules = "outer<T> = { ~T }";
+  check(
+    &format!("root = outer<int> / {{ a: int }}\n{rules}"),
+    r#"{"a":1}"#,
+    true,
+  );
+  check(&format!("root = outer<int>\n{rules}"), r#"{"a":1}"#, false);
 }
 
 #[test]

@@ -1071,11 +1071,13 @@ impl<'a> JSONValidator<'a> {
 
   fn visit_closed_group_entry(&mut self, entry: &GroupEntry<'a>) -> visitor::Result<Error> {
     if let (GroupEntry::ValueMemberKey { ge, .. }, Value::Object(_)) = (entry, self.json.as_ref()) {
-      if let Some(target) =
-        MapUnwrap::from_entry(&self.state, ge, &self.map_replay_budget.unwrap_work)
-          .map_err(|reason| Error::from_validator(self, reason.into()))?
-      {
-        return self.visit_map_unwrap(&target, ge.occur.as_ref());
+      match MapUnwrap::from_entry(&self.state, ge, &self.map_replay_budget.unwrap_work) {
+        Ok(Some(target)) => return self.visit_map_unwrap(&target, ge.occur.as_ref()),
+        Ok(None) => {}
+        Err(reason) => {
+          self.add_error(reason.into());
+          return Ok(());
+        }
       }
       if let Some((key_type, alternatives, is_cut)) = choice_member_key(&self.state, ge) {
         return self.visit_choice_key_entry(ge, key_type, &alternatives, is_cut);

@@ -2647,10 +2647,13 @@ impl<'a> CBORValidator<'a> {
     cbor::Error<T>: From<cbor::Error<std::io::Error>>,
   {
     if let (GroupEntry::ValueMemberKey { ge, .. }, Value::Map(_)) = (entry, &self.cbor) {
-      if let Some(target) = MapUnwrap::from_entry(&self.state, ge, &self.map_unwrap_budget.work)
-        .map_err(|reason| Error::from_validator(self, reason.into()))?
-      {
-        return self.visit_map_unwrap(&target, ge.occur.as_ref());
+      match MapUnwrap::from_entry(&self.state, ge, &self.map_unwrap_budget.work) {
+        Ok(Some(target)) => return self.visit_map_unwrap(&target, ge.occur.as_ref()),
+        Ok(None) => {}
+        Err(reason) => {
+          self.add_error(reason.into());
+          return Ok(());
+        }
       }
       if let Some((key_type, alternatives, is_cut)) =
         choice_member_key_for_depth(&self.state, ge, map_key_depth(&self.cbor))
