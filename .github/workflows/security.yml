@@ -27,6 +27,7 @@ jobs:
       - name: Install locked manifests
         run: |
           npm ci
+          npm --prefix scripts/eslint ci
           npm --prefix www ci
           npm --prefix cddl-lsp ci
           npm --prefix cddl-lsp/client ci
@@ -38,6 +39,7 @@ jobs:
       - name: Scan npm and Rust dependencies
         run: |
           npm audit
+          npm --prefix scripts/eslint audit
           npm --prefix www audit
           npm --prefix cddl-lsp audit
           npm --prefix cddl-lsp/client audit

@@ -25,7 +25,14 @@ const wasm = spawnSync('wasm-pack', ['--version'], { encoding: 'utf8' });
 if (wasm.status !== 0) run('cargo', ['install', 'wasm-pack', '--version', '0.15.0', '--locked']);
 
 // Install each lock independently. The old LSP postinstall hid two npm installs.
-for (const directory of ['.', 'cddl-lsp', 'cddl-lsp/client', 'cddl-lsp/server', 'www']) {
+for (const directory of [
+  '.',
+  'scripts/eslint',
+  'cddl-lsp',
+  'cddl-lsp/client',
+  'cddl-lsp/server',
+  'www',
+]) {
   run('npm', ['--prefix', directory, 'ci']);
 }
 const python = process.platform === 'win32' ? '.venv/Scripts/python.exe' : '.venv/bin/python';
