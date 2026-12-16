@@ -3759,7 +3759,7 @@ pub struct ArraySeqCtx<'a, E> {
   /// recursive group rule references that would loop without consuming
   /// elements
   pub active_group_refs: Vec<(&'a str, usize)>,
-  /// A truncated unwrap alternative, reported only if the sequence fails.
+  /// An unresolved higher-priority match, not an ordinary sequence mismatch.
   pub unwrap_limit: Option<&'static str>,
 }
 

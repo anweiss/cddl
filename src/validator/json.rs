@@ -622,7 +622,7 @@ impl<'a> JSONValidator<'a> {
       }
       NumericRecursion::InvalidConstraint => Err(Error::from_validator(
         self,
-        "recursive numeric constraint depends on its own negation".to_string(),
+        "recursive constraint depends on its own negation".to_string(),
       )),
     }
   }
@@ -2560,6 +2560,7 @@ impl<'a> JSONValidator<'a> {
     candidate.errors.clear();
     candidate.state.ctrl = Some(ControlOperator::EQ);
     candidate.state.is_ctrl_map_equality = true;
+    candidate.numeric_context.enter_negative(&self.state);
     candidate.visit_type2(controller)?;
     if candidate.errors.is_empty() {
       self.add_error("map must not match the .ne controller".into());
@@ -2834,6 +2835,9 @@ impl<'a> JSONValidator<'a> {
       if let Some(end) = self.seq_match_group_choice(gc, elems, cursor, ctx)? {
         return Ok(Some(end));
       }
+      if ctx.unwrap_limit.is_some() {
+        break;
+      }
     }
 
     Ok(None)
@@ -2894,13 +2898,7 @@ impl<'a> JSONValidator<'a> {
       GroupEntry::InlineGroup { occur, .. } => occur.as_ref().map(|o| o.occur),
     };
 
-    let (min, max) = match occur {
-      None => (1, Some(1)),
-      Some(Occur::Optional { .. }) => (0, Some(1)),
-      Some(Occur::ZeroOrMore { .. }) => (0, None),
-      Some(Occur::OneOrMore { .. }) => (1, None),
-      Some(Occur::Exact { lower, upper, .. }) => (lower.unwrap_or(0), upper),
-    };
+    let (min, max) = occurrence_bounds(occur);
 
     let mut cur = cursor;
     let mut count = 0usize;
@@ -2917,6 +2915,7 @@ impl<'a> JSONValidator<'a> {
           }
           cur = next;
         }
+        None if ctx.unwrap_limit.is_some() => return Ok(None),
         None => break,
       }
     }
@@ -2995,12 +2994,15 @@ impl<'a> JSONValidator<'a> {
             )
             .map_err(|reason| Error::from_validator(self, reason.into()))?
             {
-              ctx.unwrap_limit = ctx.unwrap_limit.or(target.limit);
               let Some((group, scope)) = target.enter_sequence(&mut self.state, cursor) else {
+                ctx.unwrap_limit = ctx.unwrap_limit.or(target.limit);
                 return Ok(None);
               };
               let result = self.seq_match_group(group, elems, cursor, ctx);
               scope.restore(&mut self.state);
+              if matches!(result, Ok(None)) {
+                ctx.unwrap_limit = ctx.unwrap_limit.or(target.limit);
+              }
               return result;
             }
           } else if let Some(rule) = unwrap_sequence_rule(self.state.cddl, ident) {
@@ -3067,10 +3069,10 @@ impl<'a> JSONValidator<'a> {
     if let Some(grule) = grule {
       result = self.seq_match_entry(&grule.entry, elems, cursor, ctx)?;
     }
-    if result.is_none() {
+    if result.is_none() && ctx.unwrap_limit.is_none() {
       for alt in alternates {
         result = self.seq_match_entry(alt, elems, cursor, ctx)?;
-        if result.is_some() {
+        if result.is_some() || ctx.unwrap_limit.is_some() {
           break;
         }
       }
@@ -3134,7 +3136,7 @@ impl<'a> JSONValidator<'a> {
       for tc in trule.value.type_choices.iter() {
         if let Type2::Array { group, .. } | Type2::Map { group, .. } = &tc.type1.type2 {
           result = self.seq_match_group(group, elems, cursor, ctx)?;
-          if result.is_some() {
+          if result.is_some() || ctx.unwrap_limit.is_some() {
             break;
           }
         }
@@ -4383,7 +4385,7 @@ impl<'a> Visitor<'a, '_, Error> for JSONValidator<'a> {
           let elems = a.clone();
           let mut ctx = ArraySeqCtx::default();
           let matched = self.seq_match_group(group, &elems, 0, &mut ctx)?;
-          if let Some(reason) = ctx.unwrap_limit.filter(|_| matched != Some(elems.len())) {
+          if let Some(reason) = ctx.unwrap_limit {
             self.add_error(reason.into());
           }
           match matched {

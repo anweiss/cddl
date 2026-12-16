@@ -107,6 +107,21 @@ fn cbor_map_inequality_matches_individual_keys_and_claims_their_values() {
       true,
     ),
     (
+      "({ a: int } .ne { a: 1 }) => tstr, * any => bool",
+      vec![(key(2), Value::Bool(false)), (key(3), text("ok"))],
+      true,
+    ),
+    (
+      "? ({ a: int } .ne { a: 1 }) => tstr, * any => bool",
+      vec![(key(2), Value::Bool(false))],
+      true,
+    ),
+    (
+      "({ a: int } .ne { a: 1 }) ^ => tstr, * any => bool",
+      vec![(key(2), Value::Bool(false)), (key(3), text("ok"))],
+      false,
+    ),
+    (
       "+ ({ a: int } .ne { a: 1 }) => tstr",
       vec![(key(2), text("second")), (key(3), text("third"))],
       true,
@@ -122,6 +137,17 @@ fn cbor_map_inequality_matches_individual_keys_and_claims_their_values() {
       None,
     );
     assert_eq!(result.is_ok(), valid, "{schema}: {result:?}");
+  }
+}
+
+#[test]
+fn map_inequality_cannot_invert_recursive_nonmembership() {
+  for schema in ["root = a\na = {} .ne a", "root = a\na = {} .ne b\nb = a"] {
+    check_limit(
+      schema,
+      "{}",
+      "recursive constraint depends on its own negation",
+    );
   }
 }
 

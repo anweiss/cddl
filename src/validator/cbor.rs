@@ -324,7 +324,7 @@ pub struct CBORValidator<'a> {
   controller_domain_checks: Arc<Mutex<HashMap<ControllerDomainProbeKey, NumericTargetProbeResult>>>,
   numeric_controller_checks: Arc<Mutex<HashMap<ControllerDomainProbeKey, bool>>>,
   controller_domains: Vec<ControllerDomain<'a>>,
-  // Candidate batch produced while visiting one repeating map member's key.
+  // Candidate batch produced while visiting one map member's key.
   // `visit_value_member_key_entry` immediately takes this relay field so the
   // physical indices cannot affect a later group entry.
   map_entry_candidates: Option<Vec<usize>>,
@@ -393,7 +393,7 @@ impl<'a> CBORValidator<'a> {
       }
       NumericRecursion::InvalidConstraint => Err(Error::from_validator(
         self,
-        "recursive numeric constraint depends on its own negation".to_string(),
+        "recursive constraint depends on its own negation".to_string(),
       )),
     }
   }
@@ -1003,6 +1003,7 @@ impl<'a> CBORValidator<'a> {
     candidate.errors.clear();
     candidate.state.ctrl = Some(ControlOperator::EQ);
     candidate.state.is_ctrl_map_equality = true;
+    candidate.numeric_context.enter_negative(&self.state);
     candidate.visit_type2(controller)?;
     if candidate.errors.is_empty() {
       self.add_error("map must not match the .ne controller".into());
@@ -1028,6 +1029,7 @@ impl<'a> CBORValidator<'a> {
       return Ok(());
     };
     let (min, max) = occurrence_bounds(self.state.occurrence);
+    let single_cut = max == Some(1) && self.state.is_cut_present;
     let mut candidates = Vec::new();
     let mut incomplete = None;
     for (index, (key, value)) in entries.iter().enumerate() {
@@ -1040,7 +1042,7 @@ impl<'a> CBORValidator<'a> {
       probe.state.data_location = key_probe_location(&self.state.data_location, key);
       probe.validate_map_inequality::<T>(target, controller)?;
       if probe.errors.is_empty() {
-        if max == Some(1) {
+        if single_cut {
           let entry = (index, key.clone(), value.clone());
           self.claim_single_map_entry(Some(entry), false);
           return Ok(());
@@ -1058,7 +1060,7 @@ impl<'a> CBORValidator<'a> {
     if let Some(reason) = incomplete {
       self.record_unwrap_diagnostic(reason, candidates.len() < min);
     }
-    if max != Some(1) {
+    if !single_cut {
       self.map_entry_candidates = Some(candidates);
     } else if min != 0 {
       self.add_error(format!(
@@ -1714,6 +1716,45 @@ impl<'a> CBORValidator<'a> {
         None
       }
     })
+  }
+
+  fn validate_member_candidate_values<T: std::fmt::Debug + 'static>(
+    &mut self,
+    entry: &ValueMemberKeyEntry<'a>,
+    candidates: Vec<usize>,
+    current_location: String,
+  ) -> visitor::Result<Error<T>>
+  where
+    cbor::Error<T>: From<cbor::Error<std::io::Error>>,
+  {
+    let (_, min, max) = choice_member_occurrence(entry, self.state.occurrence);
+    if max != Some(1) {
+      return self.validate_repeating_member_values::<T>(entry, candidates, current_location);
+    }
+    self.state.occurrence = None;
+    let Value::Map(entries) = &self.cbor else {
+      return Ok(());
+    };
+    let mut value_errors = Vec::new();
+    for index in candidates {
+      let (key, value) = &entries[index];
+      let errors = self.map_value_errors::<T>(&entry.entry_type, key, value)?;
+      if errors.is_empty() {
+        self.claim_choice_key_pair(index, entry, true, false);
+        return Ok(());
+      }
+      if value_errors.is_empty() {
+        value_errors = errors;
+      }
+    }
+    if min != 0 {
+      if value_errors.is_empty() {
+        self.add_error(format!("map requires entry matching {}", entry.entry_type));
+      } else {
+        self.errors.append(&mut value_errors);
+      }
+    }
+    Ok(())
   }
 
   fn validate_repeating_member_values<T: std::fmt::Debug + 'static>(
@@ -2627,6 +2668,9 @@ impl<'a> CBORValidator<'a> {
       if let Some(end) = self.seq_match_group_choice(gc, elems, cursor, ctx)? {
         return Ok(Some(end));
       }
+      if ctx.unwrap_limit.is_some() {
+        break;
+      }
     }
 
     Ok(None)
@@ -2697,13 +2741,7 @@ impl<'a> CBORValidator<'a> {
       GroupEntry::InlineGroup { occur, .. } => occur.as_ref().map(|o| o.occur),
     };
 
-    let (min, max) = match occur {
-      None => (1, Some(1)),
-      Some(Occur::Optional { .. }) => (0, Some(1)),
-      Some(Occur::ZeroOrMore { .. }) => (0, None),
-      Some(Occur::OneOrMore { .. }) => (1, None),
-      Some(Occur::Exact { lower, upper, .. }) => (lower.unwrap_or(0), upper),
-    };
+    let (min, max) = occurrence_bounds(occur);
 
     let mut cur = cursor;
     let mut count = 0usize;
@@ -2720,6 +2758,7 @@ impl<'a> CBORValidator<'a> {
           }
           cur = next;
         }
+        None if ctx.unwrap_limit.is_some() => return Ok(None),
         None => break,
       }
     }
@@ -2801,12 +2840,15 @@ impl<'a> CBORValidator<'a> {
             )
             .map_err(|reason| Error::from_validator(self, reason.into()))?
             {
-              ctx.unwrap_limit = ctx.unwrap_limit.or(target.limit);
               let Some((group, scope)) = target.enter_sequence(&mut self.state, cursor) else {
+                ctx.unwrap_limit = ctx.unwrap_limit.or(target.limit);
                 return Ok(None);
               };
               let result = self.seq_match_group(group, elems, cursor, ctx);
               scope.restore(&mut self.state);
+              if matches!(result, Ok(None)) {
+                ctx.unwrap_limit = ctx.unwrap_limit.or(target.limit);
+              }
               return result;
             }
           } else if let Some(rule) = unwrap_sequence_rule(self.state.cddl, ident) {
@@ -2876,10 +2918,10 @@ impl<'a> CBORValidator<'a> {
     if let Some(grule) = grule {
       result = self.seq_match_entry(&grule.entry, elems, cursor, ctx)?;
     }
-    if result.is_none() {
+    if result.is_none() && ctx.unwrap_limit.is_none() {
       for alt in alternates {
         result = self.seq_match_entry(alt, elems, cursor, ctx)?;
-        if result.is_some() {
+        if result.is_some() || ctx.unwrap_limit.is_some() {
           break;
         }
       }
@@ -2946,7 +2988,7 @@ impl<'a> CBORValidator<'a> {
       for tc in trule.value.type_choices.iter() {
         if let Type2::Array { group, .. } | Type2::Map { group, .. } = &tc.type1.type2 {
           result = self.seq_match_group(group, elems, cursor, ctx)?;
-          if result.is_some() {
+          if result.is_some() || ctx.unwrap_limit.is_some() {
             break;
           }
         }
@@ -4731,7 +4773,7 @@ where
           let elems = a.clone();
           let mut ctx = ArraySeqCtx::default();
           let matched = self.seq_match_group::<T>(group, &elems, 0, &mut ctx)?;
-          if let Some(reason) = ctx.unwrap_limit.filter(|_| matched != Some(elems.len())) {
+          if let Some(reason) = ctx.unwrap_limit {
             self.add_error(reason.into());
           }
           match matched {
@@ -5616,7 +5658,7 @@ where
 
     if let Some(candidates) = map_entry_candidates {
       debug_assert!(object_value.is_none());
-      return self.validate_repeating_member_values::<T>(entry, candidates, current_location);
+      return self.validate_member_candidate_values::<T>(entry, candidates, current_location);
     }
 
     if let Some(v) = object_value {
@@ -6997,13 +7039,23 @@ mod tests {
       ("item<wrapped>", boolean.clone(), true),
       ("item<wrapped> / bool", boolean, false),
       ("[item<wrapped> // uint]", array.clone(), true),
-      ("[item<wrapped> // bool]", array.clone(), false),
+      ("[item<wrapped> // bool]", array.clone(), true),
       (
         "[? [item<wrapped>], any, uint]",
         Value::Array(vec![array, Value::Bool(false)]),
         true,
       ),
-      ("[? [item<wrapped>], any]", nested, false),
+      ("[? [item<wrapped>], any]", nested, true),
+      (
+        "[* item<wrapped>, any]",
+        Value::Array(vec![Value::Integer(1.into())]),
+        true,
+      ),
+      (
+        "[bool // item<wrapped>]",
+        Value::Array(vec![Value::Bool(true)]),
+        false,
+      ),
     ] {
       let schema = format!("root = {root}\nitem<T> = ~T\nwrapped = #6.100(uint)");
       let cddl = crate::cddl_from_str(&schema, true).unwrap();
