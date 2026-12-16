@@ -138,22 +138,26 @@ while resetting ordinary recursion/negative scopes at a distinct payload locatio
 Unwrap depth counts active unwrapping at the current map location. A map also
 limits unwrap visits across all attempts at that location; rolling back an
 optional group or replaying a choice does not refund those visits. Each
-uncached expansion uses the shared validation allowance, even after eviction
-of a previously expanded operand. CBOR generic group calls share the named
-rule depth limit and distinguish resolved arguments and claimed-pair progress.
+uncached expansion uses the shared validation allowance. Borrowed groups stay
+cached for the validation so reusing them across a large collection does not
+consume more expansion work. Owned expansions use a bounded cache; resolving
+an evicted operand still costs work. CBOR generic and alternate-only group
+calls share the named rule depth limit and recognize claimed-pair progress.
+Generic calls distinguish resolved arguments.
 Single-member non-cut unwraps with a primitive key matcher and no upper bound
 validate repetitions in one member pass. Bounded or structural-key repetitions
 keep transactional claims so later members can reassign pairs.
 CBOR tracks physical pair ownership in an index and charges repeated group
 attempts and batched member passes by the number of pairs before copying or
 scanning the map. Reassignment during a repeated group also charges for
-the claim graph. Rollback does not refund that work.
+the claim graph. Ordinary CBOR maps without unwrap choices are metered too.
+Rollback does not refund that work.
 An optional attempt cut short by an unwrap limit can be omitted if the
 remaining members cover the map. If no alternative can establish a result, `MapUnwrapLimit`
 reports the incomplete search separately from a schema mismatch. A limited
-controller search cannot prove `.ne`. A skipped array arm cannot be bypassed
-by a lower-priority arm; a retained prefix establishes a match only when the
-complete array validates.
+controller search cannot prove `.ne`, including through `.within`. A skipped
+array arm cannot be bypassed by a lower-priority arm; a retained prefix
+establishes a match only when the complete array validates.
 
 Map key type choices match each key independently: `{ * (int / tstr) => any }`
 accepts mixed integer and text keys in CBOR. Named choices and constraints on

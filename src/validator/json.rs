@@ -3742,11 +3742,11 @@ impl<'a> Visitor<'a, '_, Error> for JSONValidator<'a> {
         self.visit_type2(target)?;
         let no_errors = self.errors.len() == error_count;
         self.visit_type2(controller)?;
-        if no_errors && self.errors.len() > error_count {
-          for _ in 0..self.errors.len() - error_count {
-            self.errors.pop();
-          }
-
+        if no_errors
+          && self.errors.len() > error_count
+          && first_map_unwrap_limit(&self.errors[error_count..]).is_none()
+        {
+          self.errors.truncate(error_count);
           self.add_error(format!(
             "expected type {} .within type {}, got {}",
             target, controller, self.json,

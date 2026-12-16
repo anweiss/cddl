@@ -741,10 +741,14 @@ const MAP_UNWRAP_DEPTH_ERROR: &str = "map unwrap recursion limit exceeded";
 const MAP_UNWRAP_TRAVERSAL_ERROR: &str = "map unwrap traversal limit exceeded";
 
 #[cfg(any(feature = "json", feature = "cbor"))]
+const MAP_GROUP_TRAVERSAL_ERROR: &str = "map group traversal limit exceeded";
+
+#[cfg(any(feature = "json", feature = "cbor"))]
 fn map_unwrap_limit_reason(reason: &str) -> Option<&'static str> {
   [
     MAP_UNWRAP_DEPTH_ERROR,
     MAP_UNWRAP_TRAVERSAL_ERROR,
+    MAP_GROUP_TRAVERSAL_ERROR,
     "map unwrap work limit exceeded",
     "map unwrap choice replay limit exceeded",
     "map unwrap generic argument resolution limit exceeded",
@@ -774,6 +778,7 @@ struct MapUnwrapWork<'a> {
 #[cfg(any(feature = "json", feature = "cbor"))]
 struct MapUnwrapCache<'a> {
   remaining: usize,
+  borrowed: HashMap<(MapUnwrapMode, String), Arc<MapUnwrap<'a>>>,
   entries: VecDeque<(MapUnwrapMode, Arc<MapUnwrap<'a>>)>,
 }
 
@@ -790,6 +795,7 @@ impl<'a> MapUnwrapWork<'a> {
     Self {
       cache: Mutex::new(MapUnwrapCache {
         remaining,
+        borrowed: HashMap::new(),
         entries: VecDeque::new(),
       }),
     }
@@ -802,12 +808,18 @@ impl<'a> MapUnwrapWork<'a> {
     args: &[Type1<'a>],
     mode: MapUnwrapMode,
   ) -> Result<Arc<MapUnwrap<'a>>, &'static str> {
-    let identity = generic_instantiation_key(&qualified_ident_key(name), args);
+    let key = (
+      mode,
+      generic_instantiation_key(&qualified_ident_key(name), args),
+    );
     let mut cache = self.cache.lock().expect("map unwrap cache lock");
+    if let Some(target) = cache.borrowed.get(&key) {
+      return Ok(Arc::clone(target));
+    }
     if let Some(index) = cache
       .entries
       .iter()
-      .position(|(kind, target)| *kind == mode && target.identity == identity)
+      .position(|(kind, target)| (*kind, &target.identity) == (key.0, &key.1))
     {
       let entry = cache.entries.remove(index).expect("cache position exists");
       let target = entry.1.clone();
@@ -816,13 +828,18 @@ impl<'a> MapUnwrapWork<'a> {
     }
     cache.remaining = cache
       .remaining
-      .checked_sub(1 + identity.len() / 256)
+      .checked_sub(1 + key.1.len() / 256)
       .ok_or("map unwrap work limit exceeded")?;
-    let target = Arc::new(MapUnwrap::resolve(cddl, name, args, identity, mode)?);
-    if cache.entries.len() == MAP_UNWRAP_CACHE_SIZE {
-      cache.entries.pop_back();
+    let target = Arc::new(MapUnwrap::resolve(cddl, name, args, key.1.clone(), mode)?);
+    // The work allowance bounds identities, but only owned expansions retain ASTs.
+    if matches!(target.group, Some(Cow::Borrowed(_))) && target.value.is_none() {
+      cache.borrowed.insert(key, Arc::clone(&target));
+    } else {
+      if cache.entries.len() == MAP_UNWRAP_CACHE_SIZE {
+        cache.entries.pop_back();
+      }
+      cache.entries.push_front((mode, Arc::clone(&target)));
     }
-    cache.entries.push_front((mode, target.clone()));
     Ok(target)
   }
 }
@@ -844,13 +861,16 @@ impl Default for MapUnwrapDiagnostics {
 
 #[cfg(any(feature = "json", feature = "cbor"))]
 impl MapUnwrapDiagnostics {
+  fn allowance_for_map(pairs: usize) -> usize {
+    MAX_MAP_UNWRAP_WORK.saturating_add(pairs.saturating_mul(MAX_ACTIVE_MAP_RULE_CALLS))
+  }
+
   fn for_map(pairs: usize) -> Self {
     Self {
       blocked: None,
       partial: None,
       failed: None,
-      remaining: MAX_MAP_UNWRAP_WORK
-        .saturating_add(pairs.saturating_mul(MAX_ACTIVE_MAP_RULE_CALLS)),
+      remaining: Self::allowance_for_map(pairs),
     }
   }
 
@@ -3927,7 +3947,7 @@ mod tests {
   #[test]
   fn unwrap_allowance_charges_expansions_but_not_cache_hits() {
     let cddl = cddl_from_str(
-      "root = { ~left, ~right }\nleft = { a: int }\nright = { b: int }",
+      "root = { ~left, ~right }\nleft = { a: int } / { b: int }\nright = { c: int }",
       true,
     )
     .unwrap();
@@ -3958,6 +3978,30 @@ mod tests {
     assert!(resolve(0).unwrap().unwrap().group.is_some());
     assert_eq!(work.cache.lock().unwrap().remaining, 1);
     assert!(resolve(1).unwrap().unwrap().group.is_some());
+  }
+
+  #[cfg(any(feature = "json", feature = "cbor"))]
+  #[test]
+  fn borrowed_unwrap_groups_survive_reuse_beyond_the_owned_cache_capacity() {
+    let count = MAP_UNWRAP_CACHE_SIZE + 2;
+    let schema = (0..count)
+      .map(|index| format!("row{index} = {{ a: int }}\n"))
+      .collect::<String>();
+    let cddl = cddl_from_str(&schema, true).unwrap();
+    let names = cddl.rules.iter().map(|rule| match rule {
+      Rule::Type { rule, .. } => &rule.name,
+      _ => panic!("expected a row type"),
+    });
+    let work = MapUnwrapWork::new(count);
+    for _ in 0..2 {
+      for name in names.clone() {
+        assert!(work
+          .resolve(&cddl, name, &[], MapUnwrapMode::Map)
+          .unwrap()
+          .group
+          .is_some());
+      }
+    }
   }
 
   fn numeric_test_state<'a>(cddl: &'a CDDL<'a>) -> ValidationState<'a> {

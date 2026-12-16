@@ -355,6 +355,20 @@ fn unresolved_controlled_map_unwrap_is_not_a_negative_match() {
 }
 
 #[test]
+fn within_preserves_incomplete_map_search_for_inequality() {
+  let rules = "\nrow = {} .eq {}";
+  for expr in ["{} .within { ~row }", "{} .ne ({} .within { ~row })"] {
+    check_limit(
+      &format!("root = {expr}{rules}"),
+      "{}",
+      "cannot unwrap an operand with an outer control operator",
+    );
+  }
+  check("root = {} .ne ({} .within { x: bool })", "{}", true);
+  check("root = {} .ne ({} .within {})", "{}", false);
+}
+
+#[test]
 fn controlled_container_unwraps_are_inconclusive_in_all_positions() {
   for (schema, data) in [
     (

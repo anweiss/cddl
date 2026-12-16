@@ -325,6 +325,7 @@ pub struct CBORValidator<'a> {
   omitted_map_limit: Option<&'static str>,
   complete_map_choices: bool,
   repeating_map_group: bool,
+  map_group_work: Option<Arc<AtomicUsize>>,
   map_unwrap_choices: Option<Arc<Mutex<MapUnwrapChoices>>>,
   map_unwrap_budget: Arc<MapUnwrapBudget<'a>>,
   // Direct non-repeating claims used by physical-pair allocation. Each claim
@@ -509,6 +510,7 @@ impl<'a> CBORValidator<'a> {
       omitted_map_limit: None,
       complete_map_choices: false,
       repeating_map_group: false,
+      map_group_work: None,
       map_unwrap_choices: None,
       map_unwrap_budget: Arc::default(),
       single_entry_claims: Vec::new(),
@@ -541,6 +543,7 @@ impl<'a> CBORValidator<'a> {
       omitted_map_limit: None,
       complete_map_choices: false,
       repeating_map_group: false,
+      map_group_work: None,
       map_unwrap_choices: None,
       map_unwrap_budget: Arc::default(),
       single_entry_claims: Vec::new(),
@@ -573,6 +576,7 @@ impl<'a> CBORValidator<'a> {
       omitted_map_limit: None,
       complete_map_choices: false,
       repeating_map_group: false,
+      map_group_work: None,
       map_unwrap_choices: None,
       map_unwrap_budget: Arc::default(),
       single_entry_claims: Vec::new(),
@@ -605,6 +609,7 @@ impl<'a> CBORValidator<'a> {
       omitted_map_limit: None,
       complete_map_choices: false,
       repeating_map_group: false,
+      map_group_work: None,
       map_unwrap_choices: None,
       map_unwrap_budget: Arc::default(),
       single_entry_claims: Vec::new(),
@@ -852,7 +857,7 @@ impl<'a> CBORValidator<'a> {
     })
   }
 
-  fn visit_planned_group_reference<T: std::fmt::Debug + 'static>(
+  fn visit_incremental_group_reference<T: std::fmt::Debug + 'static>(
     &mut self,
     entry: &TypeGroupnameEntry<'a>,
     alternates: &[&GroupEntry<'a>],
@@ -860,22 +865,38 @@ impl<'a> CBORValidator<'a> {
   where
     cbor::Error<T>: From<cbor::Error<std::io::Error>>,
   {
-    if self.map_unwrap_choices.is_none() {
-      return Ok(false);
-    }
-    if rule_from_ident(self.state.cddl, &entry.name).is_some() {
+    let has_base_rule = rule_from_ident(self.state.cddl, &entry.name).is_some();
+    if !has_base_rule && !alternates.is_empty() {
+      self.visit_named_rule_path(&entry.name, |candidate| {
+        let Some(index) = candidate.planned_map_choice(alternates.len()) else {
+          return candidate
+            .visit_group_entry_alternatives(alternates)
+            .map(|_| ());
+        };
+        let alternate = alternates.get(index).ok_or_else(|| {
+          Error::from_validator(
+            candidate,
+            "invalid named map group-choice replay index".into(),
+          )
+        })?;
+        candidate.visit_group_entry(alternate)
+      })?;
+    } else if has_base_rule && self.map_unwrap_choices.is_some() {
       // The rule visitor records the incremental choices together with the base.
       walk_type_groupname_entry(self, entry)?;
-      self.state.type_group_name_entry = None;
-      return Ok(true);
-    }
-    let Some(index) = self.planned_map_choice(alternates.len()) else {
+    } else if !alternates.is_empty() {
+      let mut matched = false;
+      self.visit_named_rule_path(&entry.name, |candidate| {
+        matched = candidate.visit_group_entry_alternatives(alternates)?;
+        Ok(())
+      })?;
+      if !matched {
+        return Ok(false);
+      }
+    } else {
       return Ok(false);
-    };
-    let alternate = alternates.get(index).ok_or_else(|| {
-      Error::from_validator(self, "invalid named map group-choice replay index".into())
-    })?;
-    self.visit_group_entry(alternate)?;
+    }
+    self.state.type_group_name_entry = None;
     Ok(true)
   }
 
@@ -1868,7 +1889,9 @@ impl<'a> CBORValidator<'a> {
         continue;
       }
       if self.repeating_map_group && !self.charge_map_reassignment(pairs) {
-        self.omitted_map_limit = self.omitted_map_limit.or(Some(MAP_UNWRAP_TRAVERSAL_ERROR));
+        self.omitted_map_limit = self
+          .omitted_map_limit
+          .or(Some(self.map_group_limit_reason()));
         return Ok(false);
       }
       if self.reassign_choice_key_pair::<T>(index, entry)? {
@@ -2518,7 +2541,9 @@ impl<'a> CBORValidator<'a> {
     let prior_repetition = self.repeating_map_group;
     let mut matched = 0;
     while max.is_none_or(|max| matched < max) {
-      if !self.charge_map_unwrap_pass(matched < min) {
+      if (prior_repetition || max != Some(1) || self.map_unwrap_choices.is_some())
+        && !self.charge_map_unwrap_pass(matched < min)
+      {
         return Ok(());
       }
       let checkpoint = self.clone();
@@ -2620,13 +2645,28 @@ impl<'a> CBORValidator<'a> {
   }
 
   fn charge_map_unwrap_work(&self, work: usize) -> bool {
-    self.map_unwrap_choices.as_ref().is_none_or(|search| {
-      search
+    if let Some(search) = &self.map_unwrap_choices {
+      return search
         .lock()
         .expect("map unwrap choices lock")
         .unwrap_diagnostics
-        .charge(work)
+        .charge(work);
+    }
+    self.map_group_work.as_ref().is_none_or(|budget| {
+      budget
+        .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |remaining| {
+          remaining.checked_sub(work)
+        })
+        .is_ok()
     })
+  }
+
+  fn map_group_limit_reason(&self) -> &'static str {
+    if self.map_unwrap_choices.is_some() {
+      MAP_UNWRAP_TRAVERSAL_ERROR
+    } else {
+      MAP_GROUP_TRAVERSAL_ERROR
+    }
   }
 
   fn charge_map_unwrap_pass(&mut self, required: bool) -> bool {
@@ -2637,7 +2677,7 @@ impl<'a> CBORValidator<'a> {
     if self.charge_map_unwrap_work(pairs.len().max(1)) {
       return true;
     }
-    self.record_unwrap_diagnostic(MAP_UNWRAP_TRAVERSAL_ERROR, required);
+    self.record_unwrap_diagnostic(self.map_group_limit_reason(), required);
     false
   }
 
@@ -2654,6 +2694,8 @@ impl<'a> CBORValidator<'a> {
         .expect("map unwrap choices lock")
         .unwrap_diagnostics
         .record(reason, blocking);
+    } else if !blocking {
+      self.omitted_map_limit = self.omitted_map_limit.or(Some(reason));
     }
     if blocking {
       self.add_error(reason.into());
@@ -2966,6 +3008,7 @@ impl<'a> CBORValidator<'a> {
     cv.state.data_location = self.state.data_location.clone();
     cv.map_unwrap_choices = self.map_unwrap_choices.clone();
     cv.repeating_map_group = self.repeating_map_group;
+    cv.map_group_work = self.map_group_work.clone();
     cv.state.eval_generic_rule = Some(entry.name.ident);
     cv.state.is_multi_type_choice = self.state.is_multi_type_choice;
     cv.state.is_multi_group_choice = self.state.is_multi_group_choice;
@@ -3503,6 +3546,22 @@ impl<'a> CBORValidator<'a> {
       return Ok(());
     };
 
+    let previous_work = self.map_group_work.replace(Arc::new(AtomicUsize::new(
+      MapUnwrapDiagnostics::allowance_for_map(keys.len()),
+    )));
+    let result = self.visit_closed_map_alternatives(group, keys);
+    self.map_group_work = previous_work;
+    result
+  }
+
+  fn visit_closed_map_alternatives<T: std::fmt::Debug + 'static>(
+    &mut self,
+    group: &Group<'a>,
+    keys: &[Value],
+  ) -> visitor::Result<Error<T>>
+  where
+    cbor::Error<T>: From<cbor::Error<std::io::Error>>,
+  {
     let initial_error_count = self.errors.len();
     let checkpoint = self.clone();
     let mut choice_errors = Vec::new();
@@ -3552,7 +3611,7 @@ impl<'a> CBORValidator<'a> {
         self.errors.is_empty() || (!retry_uncovered && parent_visible)
       };
       self.report_failed_map_limit(keys);
-      return Ok(committed);
+      return Ok(committed && first_map_unwrap_limit(&self.errors).is_none());
     }
     let checkpoint = self.clone();
     let search = Arc::new(Mutex::new(MapUnwrapChoices {
@@ -4165,11 +4224,11 @@ where
         }
         let no_errors = self.errors.len() == error_count;
         self.visit_type2(controller)?;
-        if no_errors && self.errors.len() > error_count {
-          for _ in 0..self.errors.len() - error_count {
-            self.errors.pop();
-          }
-
+        if no_errors
+          && self.errors.len() > error_count
+          && first_map_unwrap_limit(&self.errors[error_count..]).is_none()
+        {
+          self.errors.truncate(error_count);
           self.add_error(format!(
             "expected type {} .within type {}, got {:?}",
             target, controller, self.cbor,
@@ -6199,9 +6258,7 @@ where
       self.state.is_multi_group_choice = true;
     }
 
-    if self.visit_planned_group_reference::<T>(entry, &group_choice_alternates)?
-      || self.visit_group_entry_alternatives::<T>(&group_choice_alternates)?
-    {
+    if self.visit_incremental_group_reference::<T>(entry, &group_choice_alternates)? {
       return Ok(());
     }
 
@@ -7507,6 +7564,91 @@ mod tests {
       Visitor::<Error<std::io::Error>>::visit_type(&mut limited, &rule.value),
       Err(Error::RecursionLimit { .. })
     ));
+  }
+
+  #[test]
+  fn alternate_only_map_group_calls_observe_the_active_rule_allowance() {
+    let schema = "root = { g }\ng //= (a: uint)\ng //= (b: uint)";
+    let cddl = crate::cddl_from_str(schema, true).unwrap();
+    let Rule::Type { rule, .. } = &cddl.rules[0] else {
+      panic!("expected a root type");
+    };
+    let Type2::Map { group, .. } = &rule.value.type_choices[0].type1.type2 else {
+      panic!("expected a root map");
+    };
+    let choice = &group.group_choices[0];
+    let validator = CBORValidator::new(
+      &cddl,
+      Value::Map(vec![(Value::Text("a".into()), Value::Integer(1.into()))]),
+      #[cfg(feature = "additional-controls")]
+      None,
+    );
+    for replay in [false, true] {
+      let mut normal = validator.clone();
+      if replay {
+        normal.map_unwrap_choices = Some(Arc::default());
+      }
+      let mut probe = normal.clone();
+      Visitor::<Error<std::io::Error>>::visit_group_choice(&mut probe, choice).unwrap();
+      assert!(probe.errors.is_empty());
+
+      normal.state.visited_rules.extend(
+        (0..MAX_ACTIVE_MAP_RULE_CALLS)
+          .map(|index| format!("#map-rule\0{0}\0\0rule{index}\0{0}", 0)),
+      );
+      assert!(matches!(
+        Visitor::<Error<std::io::Error>>::visit_group_choice(&mut normal, choice),
+        Err(Error::RecursionLimit { .. })
+      ));
+    }
+  }
+
+  #[test]
+  fn ordinary_repeated_map_groups_observe_the_work_allowance() {
+    let pairs = Value::Map(vec![
+      (Value::Text("a".into()), Value::Integer(1.into())),
+      (Value::Text("b".into()), Value::Integer(2.into())),
+      (Value::Integer(1.into()), Value::Text("one".into())),
+      (Value::Integer(2.into()), Value::Text("two".into())),
+    ]);
+    let Value::Map(entries) = &pairs else {
+      unreachable!()
+    };
+    let keys = entries
+      .iter()
+      .map(|(key, _)| key.clone())
+      .collect::<Vec<_>>();
+    for (fallback, succeeds) in [
+      ("", false),
+      (" // a: uint, b: uint, 1 => tstr, 2 => tstr", true),
+    ] {
+      let schema = format!("root = {{ * (tstr => uint, uint => tstr){fallback} }}");
+      let cddl = crate::cddl_from_str(&schema, true).unwrap();
+      let Rule::Type { rule, .. } = &cddl.rules[0] else {
+        panic!("expected a root type");
+      };
+      let Type2::Map { group, .. } = &rule.value.type_choices[0].type1.type2 else {
+        panic!("expected a root map");
+      };
+      let mut validator = CBORValidator::new(
+        &cddl,
+        pairs.clone(),
+        #[cfg(feature = "additional-controls")]
+        None,
+      );
+      validator.map_group_work = Some(Arc::new(AtomicUsize::new(keys.len())));
+      validator
+        .visit_closed_map_alternatives::<std::io::Error>(group, &keys)
+        .unwrap();
+      if succeeds {
+        assert!(validator.errors.is_empty());
+      } else {
+        assert_eq!(
+          first_map_unwrap_limit(&validator.errors),
+          Some(MAP_GROUP_TRAVERSAL_ERROR)
+        );
+      }
+    }
   }
 
   #[test]
