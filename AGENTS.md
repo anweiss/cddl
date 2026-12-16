@@ -42,10 +42,12 @@ cargo check --lib --target wasm32-unknown-unknown
 cargo check --all --bins --examples --tests
 cargo check --all --bins --examples --tests --no-default-features
 cargo test --all
-cargo test --locked --manifest-path cddl-derive/tests/consumer/Cargo.toml
+cargo test --locked --manifest-path cddl-derive/tests/consumer/Cargo.toml --target "$(rustc -vV | sed -n 's/^host: //p')"
 ```
 
 Run `npm run build:wasm` after any Rust changes before running JavaScript tests.
+Keep the explicit native target on the standalone consumer test: it separates
+the host generator and minimal runtime builds of the `cddl` cdylib.
 Run `npm run build:lsp` after LSP changes. For interactive workflows, use
 [QA instructions](docs/qa.md). CI adds platform, MSRV and feature combinations.
 Do not claim hosted CI passed unless it actually ran. Never push or publish

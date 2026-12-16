@@ -15,6 +15,13 @@ explicit-choice = #6.37(bstr) / tstr
 bare-byte-choice = #6.37(bstr) / bstr
 bytes-or-int = bstr / int
 nested-bytes-or-text = bytes-or-int / tstr
+byte-alias-or-int = bytes / int
+nested-byte-alias-or-text = byte-alias-or-int / tstr
+empty-alias = null
+optional-int = empty-alias / int
+date-or-optional-int = tdate / optional-int
+parenthesized-array = ([uint, tstr]) / tstr
+parenthesized-number = (42) / tstr
 text-or-tagged = tdate / tstr
 
 inner = tdate / uri

@@ -76,7 +76,20 @@ fn nested_byte_choices_preserve_bytes_with_fundamental_aliases() {
     );
   }
   round_trip::<aliased::NestedBytesOrText>(&Value::Bytes(vec![0, 255]));
-  round_trip::<aliased::NestedBytesOrText>(&Value::Text("bytes".into()));
+  round_trip::<aliased::NestedByteAliasOrText>(&Value::Bytes(vec![0, 255]));
+  round_trip::<aliased::NestedByteAliasOrText>(&Value::Text("bytes".into()));
+  round_trip::<aliased::DateOrOptionalInt>(&Value::Null);
+  round_trip::<aliased::DateOrOptionalInt>(&Value::Integer(3.into()));
+}
+
+#[test]
+fn non_map_parentheses_retain_their_payload_lowering() {
+  round_trip::<ParenthesizedArray>(&Value::Array(vec![
+    Value::Integer(2.into()),
+    Value::Text("two".into()),
+  ]));
+  round_trip::<ParenthesizedNumber>(&Value::Integer(42.into()));
+  round_trip::<OptionalInt>(&Value::Null);
 }
 
 #[test]

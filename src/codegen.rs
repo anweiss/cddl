@@ -8,8 +8,7 @@ use core::marker::PhantomData;
 use std::rc::Rc;
 
 /// Seconds since the Unix epoch, retaining the integer or float wire type.
-#[derive(Clone, Copy, Debug, serde::Serialize)]
-#[serde(untagged)]
+#[derive(Clone, Copy, Debug)]
 pub enum Epoch {
   /// A signed integer timestamp, including CBOR integers below `i64::MIN`.
   Int(i128),
@@ -56,9 +55,37 @@ impl From<f64> for Epoch {
   }
 }
 
+fn ambiguous_human_epoch_float(value: f64) -> bool {
+  value <= i64::MIN as f64 || value >= u64::MAX as f64
+}
+
+impl serde::Serialize for Epoch {
+  fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+    if serializer.is_human_readable() {
+      let unsupported = match self {
+        Self::Int(value) => *value < i128::from(i64::MIN) || *value > i128::from(u64::MAX),
+        Self::Float(value) => ambiguous_human_epoch_float(*value),
+        Self::Uint(_) => false,
+      };
+      if unsupported {
+        return Err(serde::ser::Error::custom(
+          "epoch exceeds the exact JSON number range for its wire type",
+        ));
+      }
+    }
+    match *self {
+      Self::Int(value) => serializer.serialize_i128(value),
+      Self::Uint(value) => serializer.serialize_u64(value),
+      Self::Float(value) => serializer.serialize_f64(value),
+    }
+  }
+}
+
 impl<'de> serde::Deserialize<'de> for Epoch {
   fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
-    struct EpochVisitor;
+    struct EpochVisitor {
+      human_readable: bool,
+    }
 
     impl<'de> serde::de::Visitor<'de> for EpochVisitor {
       type Value = Epoch;
@@ -84,11 +111,15 @@ impl<'de> serde::Deserialize<'de> for Epoch {
       }
 
       fn visit_f64<E: serde::de::Error>(self, value: f64) -> Result<Epoch, E> {
+        if self.human_readable && ambiguous_human_epoch_float(value) {
+          return Err(E::custom("epoch number could be a rounded JSON integer"));
+        }
         Ok(Epoch::Float(value))
       }
     }
 
-    deserializer.deserialize_any(EpochVisitor)
+    let human_readable = deserializer.is_human_readable();
+    deserializer.deserialize_any(EpochVisitor { human_readable })
   }
 }
 

@@ -163,14 +163,31 @@ fn epochs_preserve_integer_and_fractional_wire_values() {
 
 #[test]
 fn epoch_codec_preserves_full_cbor_integer_range() {
-  for (header, json) in [
-    (0x3b, r#"{"t":-18446744073709551616}"#),
-    (0x1b, r#"{"t":18446744073709551615}"#),
-  ] {
+  for header in [0x3b, 0x1b] {
     let mut wire = vec![0xa1, 0x61, b't', 0xc1, header];
     wire.extend_from_slice(&[0xff; 8]);
     let decoded: TimeRecord = ciborium::from_reader(wire.as_slice()).unwrap();
     assert_eq!(to_cbor(&decoded), wire);
-    assert_eq!(serde_json::to_string(&decoded).unwrap(), json);
+    if header == 0x3b {
+      assert!(serde_json::to_string(&decoded).is_err());
+    }
+  }
+}
+
+#[test]
+fn epoch_json_rejects_out_of_range_integers_instead_of_rounding() {
+  for json in [
+    r#"{"t":-9223372036854775809}"#,
+    r#"{"t":-18446744073709551616}"#,
+    r#"{"t":18446744073709551616}"#,
+  ] {
+    assert!(serde_json::from_str::<TimeRecord>(json).is_err());
+  }
+  for json in [
+    r#"{"t":-9223372036854775808}"#,
+    r#"{"t":18446744073709551615}"#,
+  ] {
+    let record = serde_json::from_str::<TimeRecord>(json).unwrap();
+    assert_eq!(serde_json::to_string(&record).unwrap(), json);
   }
 }

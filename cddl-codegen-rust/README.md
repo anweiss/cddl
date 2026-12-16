@@ -120,6 +120,12 @@ its `cddl` crate instead. Regenerate existing output and keep the runtime
 dependency available as `cddl` in `[dependencies]`, even if the application
 only uses JSON. Custom type paths must resolve in the generated code's module.
 
+If the same native build uses the generator as a build dependency and the
+minimal runtime as a regular dependency, pass the native triple to Cargo:
+`cargo build --target "$(rustc -vV | sed -n 's/^host: //p')"`. This puts the
+host and runtime `cddl` libraries in different output directories. Cross
+builds already separate them by passing their target.
+
 Optional map fields without a field-level CBOR tag distinguish an absent key
 from a present `null`. A present value is decoded against the field's CDDL type.
 
@@ -136,10 +142,12 @@ pass validation against `undefined`. JSON has no equivalent. If the schema
 requires undefined, use a lower-level CBOR encoder that writes simple value 23
 (for example `ciborium-ll`) and validate the resulting bytes directly.
 
-`time` uses a generated epoch-seconds enum (`Int(i64)`, `Uint(u64)`, or
+`time` uses a generated epoch-seconds enum (`Int(i128)`, `Uint(u64)`, or
 `Float(f64)`) so fractional timestamps and integer wire values both survive a
 round trip. Use `.into()` on an existing `i64` or `f64` to initialize a field.
-Generated fields write CBOR tag 1; JSON keeps the numeric value.
+Generated fields write CBOR tag 1. CBOR integers retain their full range.
+JSON rejects integers outside `i64::MIN` through `u64::MAX` instead of rounding
+them, and rejects floats in the range where a rounded integer is ambiguous.
 For map keys, non-negative `Int` and `Uint` values compare equal. Floats
 compare by their binary representation and remain distinct from integers.
 

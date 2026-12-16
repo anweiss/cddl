@@ -15,6 +15,31 @@ pub mod generated_fundamental {
 
 #[cfg(test)]
 mod tests {
+  fn decode_and_reencode<T: serde::de::DeserializeOwned + serde::Serialize>(wire: &[u8]) -> T {
+    let decoded = ciborium::from_reader(wire).unwrap();
+    let mut bytes = Vec::new();
+    ciborium::into_writer(&decoded, &mut bytes).unwrap();
+    assert_eq!(bytes, wire);
+    decoded
+  }
+
+  #[test]
+  fn epoch_choices_use_the_downstream_runtime() {
+    use cddl::codegen::Epoch;
+
+    let wire = [0xc1, 0xf9, 0x3e, 0x00];
+    assert!(matches!(
+      decode_and_reencode(&wire),
+      super::SelectedTime::Time(Epoch::Float(v)) if v == 1.5
+    ));
+    assert!(matches!(
+      decode_and_reencode(&wire),
+      super::generated::SelectedTime::Time(Epoch::Float(v)) if v == 1.5
+    ));
+    decode_and_reencode::<super::fundamental::SelectedTime>(&wire);
+    decode_and_reencode::<super::generated_fundamental::SelectedTime>(&wire);
+  }
+
   #[test]
   fn generated_types_work_in_a_downstream_crate() {
     let record = super::Record {

@@ -3,3 +3,5 @@ record = {
   when: tdate,
   payload: any,
 }
+
+selected-time = time / tstr

@@ -414,7 +414,7 @@ fn explicit_cbor_tags_have_encoding_adapters() {
 #[test]
 fn nonliteral_tag_choices_report_unsupported_constraints() {
   let source = "t = (#6.<uint>(bstr)) / tstr\nrecord = { n: uint }\nwrapper = { tag: t }";
-  let options = CodegenOptions::default();
+  let mut options = CodegenOptions::default();
   assert!(generate_rust_code_for_rule(source, "record", None, &options).is_ok());
   for error in [
     generate_rust_code(source).unwrap_err(),
@@ -425,6 +425,12 @@ fn nonliteral_tag_choices_report_unsupported_constraints() {
       "{error}"
     );
   }
+  options
+    .substitutions
+    .insert("wrapper.tag".into(), "String".into());
+  let output = generate_rust_code_for_rule(source, "wrapper", None, &options).unwrap();
+  assert!(output.contains("pub tag: String"));
+  assert!(generate_rust_code_with_options(source, &options).is_err());
 }
 
 #[test]

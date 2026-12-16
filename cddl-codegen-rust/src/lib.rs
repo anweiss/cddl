@@ -345,18 +345,11 @@ fn alias_encoding(
   )
 }
 
-fn apply_alias_encodings(
-  cddl: &CDDL<'_>,
-  defs: &mut [RustTypeDef],
+fn encoding_aliases(
+  defs: &[RustTypeDef],
+  metadata: &[RustTypeDef],
   opts: &CodegenOptions,
-  root: Option<&str>,
-) -> Result<(), CodegenError> {
-  let metadata_opts = CodegenOptions {
-    preserve_tag_names: true,
-    ..opts.clone()
-  };
-  let mut metadata = collect_type_defs(cddl, &CommentMap::default(), &metadata_opts, root)?;
-  apply_options(&mut metadata, opts);
+) -> AliasMap {
   let mut aliases: AliasMap = defs
     .iter()
     .chain(metadata.iter())
@@ -373,8 +366,30 @@ fn apply_alias_encodings(
   }
   if opts.fundamental_aliases {
     aliases.insert("Any".into(), (opts.any_type().into(), None));
-    aliases.insert("Bstr".into(), ("Vec<u8>".into(), None));
+    for (ident, target) in FUNDAMENTAL_TYPES
+      .iter()
+      .filter(|(_, ty)| *ty == "Vec<u8>" || *ty == "()")
+    {
+      aliases
+        .entry(to_pascal_case(ident))
+        .or_insert_with(|| ((*target).into(), None));
+    }
   }
+  aliases
+}
+
+fn apply_alias_encodings(
+  cddl: &CDDL<'_>,
+  defs: &mut [RustTypeDef],
+  opts: &CodegenOptions,
+  root: Option<&str>,
+) -> Result<(), CodegenError> {
+  let metadata_opts = CodegenOptions {
+    preserve_tag_names: true,
+    ..opts.clone()
+  };
+  let metadata = collect_type_defs(cddl, &CommentMap::default(), &metadata_opts, root)?;
+  let aliases = encoding_aliases(defs, &metadata, opts);
   for name in aliases.keys() {
     if root.is_none() || root == Some(name.as_str()) {
       alias_encoding(name, &aliases, &mut Vec::new())?;
@@ -528,7 +543,7 @@ fn is_wire_sensitive_type(ty: &str, opts: &CodegenOptions) -> bool {
     || ty.starts_with("__CddlExplicitTag")
     || ty.trim_start_matches("::") == "ciborium::Value"
     || (opts.fundamental_aliases
-      && (ty == "Bstr"
+      && (matches!(ty, "Bstr" | "Bytes" | "Biguint" | "Bignint" | "Bigint")
         || (ty == "Any" && opts.any_type().trim_start_matches("::") == "ciborium::Value")))
 }
 
@@ -1066,7 +1081,6 @@ pub fn lower_rust_types_from_ast(
 ) -> Result<Vec<RustTypeDef>, CodegenError> {
   let comments = CommentMap::new(source);
   let mut type_defs = collect_type_defs(cddl, &comments, opts, None)?;
-  apply_options(&mut type_defs, opts);
   reject_nonprogressing_choices(&type_defs, None)?;
   append_fundamental_aliases(cddl, &mut type_defs, opts, true)?;
   apply_alias_encodings(cddl, &mut type_defs, opts, None)?;
@@ -1104,7 +1118,6 @@ pub fn generate_rust_code_for_rule_from_ast(
   let comments = CommentMap::new(source);
   let rust_rule_name = to_pascal_case(rule_name);
   let mut type_defs = collect_type_defs(cddl, &comments, opts, Some(&rust_rule_name))?;
-  apply_options(&mut type_defs, opts);
   reject_nonprogressing_choices(&type_defs, Some(&rust_rule_name))?;
   let mut fundamental_aliases = append_fundamental_aliases(cddl, &mut type_defs, opts, false)?;
   apply_alias_encodings(cddl, &mut type_defs, opts, Some(&rust_rule_name))?;
@@ -1489,8 +1502,9 @@ fn collect_type_defs(
     }
   }
   defs.extend(groups.helpers);
-  reject_unsupported_tag_choices(&defs, root, &groups.unsupported_tag_choices)?;
   apply_recursive_boxing(&mut defs);
+  apply_options(&mut defs, opts);
+  reject_unsupported_tag_choices(&defs, root, &groups.unsupported_tag_choices)?;
   Ok(defs)
 }
 
@@ -1905,7 +1919,10 @@ fn type_choice_to_variant(
     doc.extend(clean_comment_lines(&attached.0));
   }
   append_choice_docs(&mut doc, comments.docs_for(type1.span.2));
-  let ty = unparenthesized_type2(&type1.type2);
+  let ty = match unparenthesized_type2(&type1.type2) {
+    unwrapped @ (Type2::Map { .. } | Type2::TaggedData { .. }) => unwrapped,
+    _ => &type1.type2,
+  };
   match ty {
     Type2::Typename { ident, .. } => {
       let ident_str = ident.ident;
@@ -4910,7 +4927,7 @@ fn render_enum(
   if preserve_wire
     || variants
       .iter()
-      .any(|variant| is_string_literal_variant(variant) || plain_unit_payload(variant))
+      .any(|variant| is_string_literal_variant(variant) || plain_unit_payload(variant, aliases))
   {
     return render_mixed_enum(
       output,
@@ -5126,8 +5143,21 @@ fn is_string_literal_variant(variant: &RustEnumVariant) -> bool {
   variant.inner_type.is_none() && variant.rename.is_some()
 }
 
-fn plain_unit_payload(variant: &RustEnumVariant) -> bool {
-  variant.inner_type.as_deref() == Some("()") && variant.encoding.is_none() && !variant.is_boxed
+fn plain_unit_payload(variant: &RustEnumVariant, aliases: &BTreeMap<String, String>) -> bool {
+  if variant.encoding.is_some() || variant.is_boxed {
+    return false;
+  }
+  let mut ty = variant.inner_type.as_deref();
+  for _ in 0..=aliases.len() {
+    if ty == Some("()") {
+      return true;
+    }
+    ty = ty.and_then(|name| aliases.get(name)).map(String::as_str);
+    if ty.is_none() {
+      break;
+    }
+  }
+  false
 }
 
 fn enum_key_derives(
@@ -5208,7 +5238,7 @@ fn render_mixed_enum(
   }
   writeln!(output, "}}")?;
   render_mixed_enum_serialize(output, name, &variants, wire.map(|(tag_mod, _)| tag_mod))?;
-  render_mixed_enum_deserialize(output, name, &variants, wire, synthesized_other)
+  render_mixed_enum_deserialize(output, name, &variants, aliases, wire, synthesized_other)
 }
 
 fn render_mixed_enum_serialize(
@@ -5316,6 +5346,7 @@ fn render_mixed_enum_deserialize(
   output: &mut String,
   name: &str,
   variants: &[RustEnumVariant],
+  aliases: &BTreeMap<String, String>,
   wire: Option<(&str, bool)>,
   synthesized_other: bool,
 ) -> Result<(), CodegenError> {
@@ -5328,7 +5359,7 @@ fn render_mixed_enum_deserialize(
     render_choice_encoding_wrappers(output, variants, tag_mod)?;
     render_cbor_choice_body(output, variants, group_choice, tag_mod, synthesized_other)?;
   }
-  render_mixed_choice_proxy(output, variants)?;
+  render_mixed_choice_proxy(output, variants, aliases)?;
   render_mixed_enum_decode_arms(output, variants)?;
   writeln!(output, "        }})\n    }}\n}}")?;
   Ok(())
@@ -5337,12 +5368,16 @@ fn render_mixed_enum_deserialize(
 fn render_mixed_choice_proxy(
   output: &mut String,
   variants: &[RustEnumVariant],
+  aliases: &BTreeMap<String, String>,
 ) -> Result<(), CodegenError> {
   let has_literals = variants.iter().any(is_string_literal_variant);
   if has_literals {
     render_mixed_literal_helper(output, variants)?;
   }
-  if variants.iter().any(plain_unit_payload) {
+  if variants
+    .iter()
+    .any(|variant| plain_unit_payload(variant, aliases))
+  {
     output.push_str(
       r#"
         fn __cddl_unit<'de, D: serde::Deserializer<'de>>(d: D) -> Result<(), D::Error> {
@@ -5368,7 +5403,7 @@ fn render_mixed_choice_proxy(
       Some(_) if variant.encoding.is_some() => {
         writeln!(output, "            V{i}(__CddlEncoded{i}),")?
       }
-      Some(_) if plain_unit_payload(variant) => writeln!(
+      Some(_) if plain_unit_payload(variant, aliases) => writeln!(
         output,
         "            V{i}(#[serde(deserialize_with = \"__cddl_unit\")] ()),"
       )?,
