@@ -546,6 +546,85 @@ fn repeating_unwrapped_cbor_rows_match_each_composite_key_value_pair() {
 }
 
 #[test]
+fn repeating_unwrapped_cbor_rows_match_array_keys_with_sequence_unwraps() {
+  use ciborium::value::Value;
+
+  let schema = "r = { + ~row }\nrow = { [~pair, bool] => tstr }\npair = [uint, uint]";
+  for (items, valid) in [
+    (
+      vec![
+        Value::Integer(1.into()),
+        Value::Integer(2.into()),
+        Value::Bool(true),
+      ],
+      true,
+    ),
+    (vec![Value::Integer(1.into()), Value::Bool(true)], false),
+    (
+      vec![
+        Value::Integer(1.into()),
+        Value::Bool(true),
+        Value::Integer(2.into()),
+      ],
+      false,
+    ),
+  ] {
+    let mut bytes = Vec::new();
+    ciborium::into_writer(
+      &Value::Map(vec![(Value::Array(items), Value::Text("v".into()))]),
+      &mut bytes,
+    )
+    .unwrap();
+    let result = cddl::validate_cbor_from_slice(
+      schema,
+      &bytes,
+      #[cfg(feature = "additional-controls")]
+      None,
+    );
+    assert_eq!(result.is_ok(), valid, "{result:?}");
+  }
+}
+
+#[test]
+fn repeating_cbor_rows_batch_named_choice_keys() {
+  use ciborium::value::Value;
+
+  let mut pairs = (0..200)
+    .map(|index| {
+      let key = if index % 2 == 0 {
+        Value::Integer(index.into())
+      } else {
+        Value::Text(index.to_string())
+      };
+      (key, Value::Integer(index.into()))
+    })
+    .collect::<Vec<_>>();
+  for (body, extra) in [
+    ("* (label => uint)", ""),
+    ("* row<uint>, ? bool => tstr", "\nrow<T> = (label => T,)"),
+    ("+ ~row, ? bool => tstr", "\nrow = { label => uint }"),
+  ] {
+    let schema = format!("r = {{ {body} }}\nlabel = key\nkey = int / tstr{extra}");
+    let validate = |pairs: &[(Value, Value)]| {
+      let mut bytes = Vec::new();
+      ciborium::into_writer(&Value::Map(pairs.to_vec()), &mut bytes).unwrap();
+      cddl::validate_cbor_from_slice(
+        &schema,
+        &bytes,
+        #[cfg(feature = "additional-controls")]
+        None,
+      )
+    };
+    let result = validate(&pairs);
+    assert!(result.is_ok(), "{}: {:?}", schema, result);
+    let original = std::mem::replace(&mut pairs[0].1, Value::Bool(true));
+    let result = validate(&pairs);
+    assert!(result.is_err(), "{}: {:?}", schema, result);
+    pairs[0].1 = original;
+  }
+}
+
+#[test]
 fn repeating_unwrapped_cbor_groups_reassign_non_cut_pairs_independent_of_order() {
   use ciborium::value::Value;
 

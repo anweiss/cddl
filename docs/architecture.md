@@ -144,9 +144,10 @@ consume more expansion work. Owned expansions use a bounded cache; resolving
 an evicted operand still costs work. CBOR generic and alternate-only group
 calls share the named rule depth limit and recognize claimed-pair progress.
 Generic calls distinguish resolved arguments.
-Single-member non-cut unwraps with a primitive key matcher and no upper bound
-validate repetitions in one member pass. Bounded or structural-key repetitions
-keep transactional claims so later members can reassign pairs.
+Unbounded single-member non-cut groups with a primitive key matcher or a
+named key choice validate repetitions in one member pass. Bounded repetitions
+and other key matchers keep transactional claims so later members can
+reassign pairs.
 CBOR tracks physical pair ownership in an index and charges repeated group
 attempts and batched member passes by the number of pairs before copying or
 scanning the map. Reassignment during a repeated group also charges for

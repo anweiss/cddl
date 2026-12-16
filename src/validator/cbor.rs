@@ -2894,30 +2894,33 @@ impl<'a> CBORValidator<'a> {
       || t1.operator.is_some()
       || ident.socket.is_some()
       || params.is_some_and(|params| params.params.iter().any(|param| param.param == *ident))
+      || generic_argument_for_ident(&self.state, ident).is_some()
     {
       return false;
     }
-    // Only the primitive identifier visitor is known to collect a full batch.
-    // A structural key visitor can select just one physical pair.
     let cddl = self.state.cddl;
-    evaluation_rule_from_ident(&self.state, ident).is_none()
-      && type_choice_types_from_ident(cddl, ident).is_empty()
-      && generic_argument_for_ident(&self.state, ident).is_none()
-      && (matches!(
-        lookup_ident(ident.ident),
-        Token::ANY
-          | Token::TSTR
-          | Token::TEXT
-          | Token::BSTR
-          | Token::BYTES
-          | Token::BOOL
-          | Token::NIL
-          | Token::NULL
-          | Token::UNDEFINED
-          | Token::BIGUINT
-          | Token::BIGNINT
-          | Token::BIGINT
-      ) || ident_numeric_kind(cddl, ident).is_some())
+    if evaluation_rule_from_ident(&self.state, ident).is_some()
+      || !type_choice_types_from_ident(cddl, ident).is_empty()
+    {
+      // The choice visitor counts complete pairs across all alternatives.
+      // Other named types can reach a structural, single-pair visitor.
+      return choice_member_key_for_depth(&self.state, ge, 0).is_some();
+    }
+    matches!(
+      lookup_ident(ident.ident),
+      Token::ANY
+        | Token::TSTR
+        | Token::TEXT
+        | Token::BSTR
+        | Token::BYTES
+        | Token::BOOL
+        | Token::NIL
+        | Token::NULL
+        | Token::UNDEFINED
+        | Token::BIGUINT
+        | Token::BIGNINT
+        | Token::BIGINT
+    ) || ident_numeric_kind(cddl, ident).is_some()
   }
 
   fn visit_repeating_map_member<T: std::fmt::Debug + 'static>(
@@ -7036,7 +7039,9 @@ impl<'s, 'a> KeyDomainWalk<'s, 'a> {
   /// Whether an array entry stands for exactly one item of a known type.
   fn fixed_array_entry(&self, entry: &GroupEntry<'a>) -> bool {
     match entry {
-      GroupEntry::ValueMemberKey { ge, .. } => ge.occur.is_none() && ge.member_key.is_none(),
+      GroupEntry::ValueMemberKey { ge, .. } => {
+        ge.occur.is_none() && ge.member_key.is_none() && unwrap_operand(&ge.entry_type).is_none()
+      }
       GroupEntry::TypeGroupname { ge, .. } => {
         ge.occur.is_none() && ge.generic_args.is_none() && !self.names_group(&ge.name)
       }
