@@ -403,17 +403,39 @@ fn buffered_choice_budget_is_shared_by_nested_attempts_and_resets() {
   use __cddl_tag_helpers_ScopedT::CborChoiceBudget as OuterBudget;
   {
     let budget = OuterBudget::enter().unwrap();
-    budget.charge(1).unwrap();
+    budget.buffer(1).unwrap();
     assert!((0..256).any(|_| {
       NestedBudget::enter()
-        .and_then(|nested| nested.charge(1))
+        .and_then(|nested| nested.buffer(1))
         .is_err()
     }));
-    assert!(budget.exhausted());
+    assert!(budget.check().is_err());
   }
   let fresh = NestedBudget::enter().unwrap();
+  fresh.buffer(1).unwrap();
   assert!(fresh.charge(1).is_ok());
-  assert!(!fresh.exhausted());
+  assert!(fresh.check().is_ok());
+}
+
+#[test]
+fn generated_choices_charge_before_replaying_the_buffer() {
+  use cddl_codegen_runtime::CborChoiceBudget;
+
+  let wire = Value::Bytes(vec![1, 2]);
+  let bytes = to_cbor(&wire);
+  let weight = __cddl_tag_helpers_ScopedT::cbor_weight(&wire);
+  {
+    let budget = CborChoiceBudget::enter().unwrap();
+    budget.buffer(weight).unwrap();
+    // Leave just enough work to buffer the nested choice, not to replay it.
+    budget.charge(63 * weight).unwrap();
+    let error = ciborium::from_reader::<BytesOrInt, _>(bytes.as_slice()).unwrap_err();
+    assert!(error
+      .to_string()
+      .contains("CBOR choice decoding limit exceeded"));
+    assert!(budget.check().is_err());
+  }
+  round_trip::<BytesOrInt>(&wire);
 }
 
 #[test]

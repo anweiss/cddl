@@ -1,9 +1,6 @@
 //! Shared runtime types and decoding support for generated Rust code.
 
-extern crate std;
-
 use core::cell::Cell;
-use core::convert::TryFrom;
 use core::marker::PhantomData;
 use std::rc::Rc;
 
@@ -59,11 +56,15 @@ fn unsupported_human_epoch_float(value: f64) -> bool {
   !value.is_finite() || value <= i64::MIN as f64 || value >= u64::MAX as f64
 }
 
+fn unsupported_human_epoch_int(value: i128) -> bool {
+  !(i128::from(i64::MIN)..=i128::from(u64::MAX)).contains(&value)
+}
+
 impl serde::Serialize for Epoch {
   fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
     if serializer.is_human_readable() {
       let unsupported = match self {
-        Self::Int(value) => *value < i128::from(i64::MIN) || *value > i128::from(u64::MAX),
+        Self::Int(value) => unsupported_human_epoch_int(*value),
         Self::Float(value) => unsupported_human_epoch_float(*value),
         Self::Uint(_) => false,
       };
@@ -99,6 +100,9 @@ impl<'de> serde::Deserialize<'de> for Epoch {
       }
 
       fn visit_i128<E: serde::de::Error>(self, value: i128) -> Result<Epoch, E> {
+        if self.human_readable && unsupported_human_epoch_int(value) {
+          return Err(E::custom("epoch exceeds the exact JSON integer range"));
+        }
         Ok(Epoch::Int(value))
       }
 
@@ -138,7 +142,7 @@ impl CborChoiceBudget {
   pub fn enter() -> Result<Self, &'static str> {
     CHOICES.with(|state| {
       let (depth, remaining, exceeded) = state.get();
-      if depth >= 64 || (depth > 0 && remaining == 0) {
+      if exceeded || depth >= 64 || (depth > 0 && remaining == 0) {
         state.set((depth, remaining, true));
         return Err(LIMIT);
       }
@@ -147,24 +151,36 @@ impl CborChoiceBudget {
     })
   }
 
-  pub fn charge(&self, weight: usize) -> Result<(), &'static str> {
+  pub fn buffer(&self, weight: usize) -> Result<(), &'static str> {
     CHOICES.with(|state| {
-      let (depth, remaining, exceeded) = state.get();
-      if depth == 1 {
-        // Bound repeat visits by the size of the original buffered value.
-        state.set((depth, weight.saturating_mul(32), exceeded));
-      } else if let Some(remaining) = remaining.checked_sub(weight) {
-        state.set((depth, remaining, exceeded));
-      } else {
-        state.set((depth, 0, true));
+      let (depth, _, exceeded) = state.get();
+      if exceeded {
         return Err(LIMIT);
+      }
+      if depth == 1 {
+        // The initial read is unavoidable; bound all subsequent work.
+        state.set((depth, weight.saturating_mul(64), exceeded));
+      } else {
+        self.charge(weight)?;
       }
       Ok(())
     })
   }
 
-  pub fn exhausted(&self) -> bool {
-    CHOICES.with(|state| state.get().2)
+  pub fn charge(&self, weight: usize) -> Result<(), &'static str> {
+    CHOICES.with(|state| {
+      let (depth, remaining, exceeded) = state.get();
+      if exceeded || weight > remaining {
+        state.set((depth, 0, true));
+        return Err(LIMIT);
+      }
+      state.set((depth, remaining - weight, false));
+      Ok(())
+    })
+  }
+
+  pub fn check(&self) -> Result<(), &'static str> {
+    CHOICES.with(|state| if state.get().2 { Err(LIMIT) } else { Ok(()) })
   }
 }
 
@@ -178,5 +194,35 @@ impl Drop for CborChoiceBudget {
         (depth - 1, remaining, exceeded)
       });
     });
+  }
+}
+
+#[cfg(test)]
+mod tests {
+  use super::*;
+  use serde::de::value::{Error, I128Deserializer};
+  use serde::Deserialize;
+
+  #[test]
+  fn human_readable_epoch_checks_even_exact_wide_integers() {
+    let decode = |n| Epoch::deserialize(I128Deserializer::<Error>::new(n));
+    for endpoint in [i128::from(i64::MIN), i128::from(u64::MAX)] {
+      assert_eq!(decode(endpoint).unwrap(), Epoch::Int(endpoint));
+    }
+    assert!(decode(i128::from(i64::MIN) - 1).is_err());
+    assert!(decode(i128::from(u64::MAX) + 1).is_err());
+  }
+
+  #[test]
+  fn top_level_replays_spend_the_budget_without_resetting_it() {
+    let budget = CborChoiceBudget::enter().unwrap();
+    budget.buffer(3).unwrap();
+    let mut attempts = 0;
+    while attempts < 100 && budget.charge(3).is_ok() {
+      attempts += 1;
+    }
+    assert!((1..100).contains(&attempts));
+    assert!(budget.check().is_err());
+    assert!(budget.charge(1).is_err());
   }
 }

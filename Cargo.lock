@@ -253,6 +253,13 @@ dependencies = [
 ]
 
 [[package]]
+name = "cddl-codegen-runtime"
+version = "0.1.0"
+dependencies = [
+ "serde",
+]
+
+[[package]]
 name = "cddl-codegen-rust"
 version = "0.1.0"
 dependencies = [
@@ -263,7 +270,7 @@ dependencies = [
 name = "cddl-derive"
 version = "0.1.0"
 dependencies = [
- "cddl",
+ "cddl-codegen-runtime",
  "cddl-codegen-rust",
  "ciborium",
  "proc-macro2",

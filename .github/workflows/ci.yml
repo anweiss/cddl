@@ -11,6 +11,7 @@ on:
       - 'Cargo.lock'
       - 'src/**'
       - 'tests/**'
+      - 'cddl-codegen-runtime/**'
       - 'cddl-codegen-rust/**'
       - 'cddl-derive/**'
   pull_request:
@@ -42,10 +43,8 @@ jobs:
           cargo +${{ matrix.rust_toolchain }} check --locked --all --bins --examples --tests
 
       - name: Check standalone derive consumer
-        shell: bash
         run: |
-          host=$(rustc +${{ matrix.rust_toolchain }} -vV | sed -n 's/^host: //p')
-          cargo +${{ matrix.rust_toolchain }} check --locked --tests --target "$host" --manifest-path cddl-derive/tests/consumer/Cargo.toml
+          cargo +${{ matrix.rust_toolchain }} check --locked --tests --manifest-path cddl-derive/tests/consumer/Cargo.toml
 
       - name: Install thumbv7em-none-eabihf target
         run: rustup target add thumbv7em-none-eabihf --toolchain ${{ matrix.rust_toolchain }}
@@ -91,7 +90,7 @@ jobs:
 
       - name: Check runtime-only compilation for wasm target
         run: |
-          cargo +${{ matrix.rust_toolchain }} check --locked -p cddl --lib --target wasm32-unknown-unknown --no-default-features --features codegen-runtime
+          cargo +${{ matrix.rust_toolchain }} check --locked -p cddl-codegen-runtime --lib --target wasm32-unknown-unknown
 
   test-suite:
     strategy:
@@ -124,11 +123,8 @@ jobs:
           cargo +${{ matrix.rust_toolchain }} test -p cddl --features modules -- --nocapture
 
       - name: Test standalone derive consumer
-        shell: bash
         run: |
-          # Keep the minimal target runtime separate from the host code generator.
-          host=$(rustc +${{ matrix.rust_toolchain }} -vV | sed -n 's/^host: //p')
-          cargo +${{ matrix.rust_toolchain }} test --locked --target "$host" --manifest-path cddl-derive/tests/consumer/Cargo.toml
+          cargo +${{ matrix.rust_toolchain }} test --locked --manifest-path cddl-derive/tests/consumer/Cargo.toml
 
       - name: Run native tests with the LSP feature
         if: matrix.os == 'ubuntu-latest'
@@ -229,4 +225,4 @@ jobs:
       - name: cargo +${{ matrix.rust_toolchain }} clippy
         if: ${{ always() }}
         run: |
-          cargo +${{ matrix.rust_toolchain }} clippy -p cddl -p cddl-codegen-rust --lib --target wasm32-unknown-unknown
+          cargo +${{ matrix.rust_toolchain }} clippy -p cddl -p cddl-codegen-rust -p cddl-codegen-runtime --lib --target wasm32-unknown-unknown

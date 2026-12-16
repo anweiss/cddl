@@ -681,8 +681,6 @@ extern crate base64_url;
 
 /// Abstract syntax tree representing a CDDL definition
 pub mod ast;
-#[cfg(feature = "codegen-runtime")]
-pub mod codegen;
 /// Static error messages
 #[allow(missing_docs)]
 pub mod error;

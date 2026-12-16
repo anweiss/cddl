@@ -104,7 +104,7 @@
 //! | `bool`, `true`, `false` | `bool` |
 //! | `uint`, `unsigned` | `u64` |
 //! | `int`, `integer`, `nint` | `i64` |
-//! | `time` | `cddl::codegen::Epoch`, shared across invocations; use `.into()` for `i64` or `f64` and `Epoch::Uint` for `u64` |
+//! | `time` | `cddl_codegen_runtime::Epoch`, shared across invocations; use `.into()` for `i64` or `f64` and `Epoch::Uint` for `u64` |
 //! | `float16`, `float32`, `float64`, `float16-32`, `float32-64`, `float`, `number` | `f64` |
 //! | `tstr`, `text`, `tdate`, `uri`, `b64url`, `b64legacy`, `regexp` | `String` |
 //! | `bstr`, `bytes`, `biguint`, `bignint`, `bigint` | `Vec<u8>` |
@@ -182,16 +182,13 @@
 //! serde_with = { version = "3", features = ["macros"] }
 //! ciborium = "0.2"
 //! serde_json = "1"
-//! cddl = { version = "0.11.0", default-features = false, features = ["codegen-runtime"] }
+//! cddl-codegen-runtime = "0.1"
 //! ```
 //!
 //! Keep the dependency names shown here: generated paths refer to `serde`,
-//! `serde_with`, `ciborium`, `serde_json`, and `cddl` directly. A custom `any_type` or
+//! `serde_with`, `ciborium`, `serde_json`, and `cddl_codegen_runtime` directly. A custom `any_type` or
 //! `substitute` path also requires its defining crate to be available to the
 //! consumer. You can omit schema-specific dependencies using the table below.
-//! When Cargo builds the generator and a minimal runtime with different
-//! features on the same architecture, pass your host triple as `--target`
-//! (see `rustc -vV`) to separate their artifacts.
 //!
 //! Generated types always depend on `serde`. Some CDDL constructs pull in
 //! additional crates, and only when the schema actually uses them:
@@ -200,14 +197,16 @@
 //! |---|---|---|
 //! | `bstr` / `bytes` | `Vec<u8>` annotated with `#[serde_as(as = "serde_with::Bytes")]` | `serde_with` (feature `macros`) |
 //! | `tdate`, `uri`, `b64url`, `b64legacy`, `regexp` | the inner type plus a CBOR tag serde helper | `ciborium` |
-//! | `time` | shared `Epoch` and a CBOR tag serde helper | `ciborium`, `cddl` (feature `codegen-runtime`) |
-//! | Choices preserving CBOR bytes, tags, raw `ciborium::Value`, or anonymous maps | CBOR choice buffering | `ciborium`, `cddl` (feature `codegen-runtime`) |
-//! | Integer-keyed group choices | CBOR choice buffering | `ciborium`, `cddl` (feature `codegen-runtime`) |
+//! | `time` | shared `Epoch` and a CBOR tag serde helper | `ciborium`, `cddl-codegen-runtime` |
+//! | Choices preserving CBOR bytes, tags, raw `ciborium::Value`, or anonymous maps | CBOR choice buffering | `ciborium`, `cddl-codegen-runtime` |
+//! | Integer-keyed group choices | CBOR choice buffering | `ciborium`, `cddl-codegen-runtime` |
 //! | Optional groups with integer literal keys | routed CBOR map entries preserving integer keys | `ciborium` |
 //! | `any` | `serde_json::Value` | `serde_json` |
 //!
 //! Generated CBOR paths require `ciborium` at compile time, even in
 //! applications that only use JSON.
+//! Buffered integer-keyed group maps reject JSON decoding rather than silently
+//! interpreting their integer keys as text.
 //!
 //! `bstr` needs `serde_with` because serde encodes a bare `Vec<u8>` as an array
 //! of integers rather than as a CBOR byte string (major type 2). See

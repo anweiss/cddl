@@ -113,18 +113,11 @@ feature in `[dependencies]`. Depending on the schema, it also needs
 `ciborium` for CBOR tags, wire-preserving choices, and integer-keyed optional
 groups or group choices, and `serde_json` for the default `any` representation.
 Epoch timestamps and wire-preserving choices also need
-`cddl = { version = "0.11.0", default-features = false, features = ["codegen-runtime"] }`
-to share `cddl::codegen::Epoch` and the decoding budget across generated types.
-When testing against the workspace before release, use a path dependency on
-its `cddl` crate instead. Regenerate existing output and keep the runtime
-dependency available as `cddl` in `[dependencies]`, even if the application
-only uses JSON. Custom type paths must resolve in the generated code's module.
-
-If the same native build uses the generator as a build dependency and the
-minimal runtime as a regular dependency, pass the native triple to Cargo:
-`cargo build --target "$(rustc -vV | sed -n 's/^host: //p')"`. This puts the
-host and runtime `cddl` libraries in different output directories. Cross
-builds already separate them by passing their target.
+`cddl-codegen-runtime = "0.1"` to share `cddl_codegen_runtime::Epoch` and the
+decoding budget across generated types. This Serde-only crate does not link
+the CDDL parser or validators. Keep the runtime dependency in
+`[dependencies]` even if the application only uses JSON. Custom type paths
+must resolve in the generated code's module.
 
 Optional map fields without a field-level CBOR tag distinguish an absent key
 from a present `null`. A present value is decoded against the field's CDDL type.
@@ -157,8 +150,8 @@ and `.size` do not create distinct Rust representations; decoding cannot
 distinguish such alternatives without also validating their constraints.
 
 Generated CBOR choices that buffer wire values share a decoding budget across
-nested attempts in each generated helper module. A limit can reject deeply
-nested or ambiguous inputs; successful fallback alternatives can still match.
+nested types and charge it for each replay. Reaching the limit ends the choice
+search and returns a decoding error.
 Distinct payload types and string literals are retained; colliding Rust variant
 names receive numeric suffixes.
 
@@ -177,6 +170,8 @@ kept and entries are routed by key type. CBOR tags are preserved both on keys
 themselves and inside composite keys.
 Integer literal keys become fixed fields (`? 1 => int` becomes `n1: Option<i64>`);
 their CBOR serialization preserves integer keys and the value's encoding.
+Buffered group maps with integer keys reject JSON decoding rather than silently
+discarding entries whose keys were converted to strings.
 Rust field-name collisions receive suffixes without renaming named wire keys;
 suffixes do not collide with other declared field names.
 Generated numeric-map helpers use private generic parameter names so schema

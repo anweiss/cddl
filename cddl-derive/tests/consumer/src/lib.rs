@@ -25,7 +25,7 @@ mod tests {
 
   #[test]
   fn epoch_choices_use_the_downstream_runtime() {
-    use cddl::codegen::Epoch;
+    use cddl_codegen_runtime::Epoch;
 
     let wire = [0xc1, 0xf9, 0x3e, 0x00];
     assert!(matches!(

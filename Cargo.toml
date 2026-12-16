@@ -1,5 +1,5 @@
 [workspace]
-members = ["cddl-codegen-rust", "cddl-derive"]
+members = ["cddl-codegen-runtime", "cddl-codegen-rust", "cddl-derive"]
 resolver = "2"
 
 [package]
@@ -16,6 +16,7 @@ edition = "2018"
 rust-version = "1.88.0"
 exclude = [
     "cddl-lsp/**/*",
+    "cddl-codegen-runtime/**/*",
     "cddl-codegen-rust/**/*",
     "cddl-derive/**/*",
     "www/**/*",
@@ -151,7 +152,6 @@ ast-parent = []
 json = ["std"]
 cbor = ["std"]
 csv-validate = ["std", "json", "csv"]
-codegen-runtime = ["serde", "_build-parser"]
 # CDDL module structure (draft-ietf-cbor-cddl-modules-07). Default-off: with the
 # feature disabled, parsing behavior is unchanged from RFC 8610.
 modules = []

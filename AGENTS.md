@@ -4,6 +4,7 @@
 
 - `src/`: Rust library, CLI, AST, parser and JSON/CBOR/CSV validators.
 - `cddl-codegen-rust/`: Rust code generator. `cddl-derive/`: derive macros and standalone consumer.
+- `cddl-codegen-runtime/`: shared Serde types and decoding support for generated code.
 - `cddl-lsp/client/`: VS Code extension; `cddl-lsp/server/`: stdio/IPC language server.
 - `www/`: browser-only playground using the generated web WASM package.
 - `tests/`: native and WASM Rust regressions. `www/tests/` and
@@ -42,12 +43,10 @@ cargo check --lib --target wasm32-unknown-unknown
 cargo check --all --bins --examples --tests
 cargo check --all --bins --examples --tests --no-default-features
 cargo test --all
-cargo test --locked --manifest-path cddl-derive/tests/consumer/Cargo.toml --target "$(rustc -vV | sed -n 's/^host: //p')"
+cargo test --locked --manifest-path cddl-derive/tests/consumer/Cargo.toml
 ```
 
 Run `npm run build:wasm` after any Rust changes before running JavaScript tests.
-Keep the explicit native target on the standalone consumer test: it separates
-the host generator and minimal runtime builds of the `cddl` cdylib.
 Run `npm run build:lsp` after LSP changes. For interactive workflows, use
 [QA instructions](docs/qa.md). CI adds platform, MSRV and feature combinations.
 Do not claim hosted CI passed unless it actually ran. Never push or publish

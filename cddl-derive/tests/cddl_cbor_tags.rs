@@ -195,7 +195,7 @@ fn epoch_json_rejects_out_of_range_integers_instead_of_rounding() {
 
 #[test]
 fn epoch_json_rejects_nonfinite_values_instead_of_emitting_null() {
-  use cddl_codegen_rust::cddl::codegen::Epoch;
+  use cddl_codegen_runtime::Epoch;
 
   for value in [f64::NAN, f64::INFINITY, f64::NEG_INFINITY] {
     let record = TimeRecord {

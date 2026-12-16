@@ -23,6 +23,16 @@ fn numeric_choices_preserve_integer_keys_and_byte_strings() {
 }
 
 #[test]
+fn numeric_group_maps_reject_lossy_json_decoding() {
+  for input in [json!({}), json!({"1": -1, "5": [42]})] {
+    let error = serde_json::from_value::<NumericChoice>(input).unwrap_err();
+    assert!(error.to_string().contains("require CBOR decoding"));
+  }
+  let error = serde_json::from_value::<MixedKeys>(json!({"5": "text"})).unwrap_err();
+  assert!(error.to_string().contains("require CBOR decoding"));
+}
+
+#[test]
 fn text_and_integer_keys_with_the_same_spelling_route_separately() {
   for wire in [
     &[0xa2, 0x61, b'5', 0x61, b'x', 5, 0x40][..],

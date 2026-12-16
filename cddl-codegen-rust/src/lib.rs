@@ -3141,7 +3141,7 @@ fn render_tag_helpers(
   }
   render_choice_byte_adapter(output, defs);
   if epoch || tags.iter().any(|tag| tag.ident == "time") {
-    writeln!(output, "    pub use ::cddl::codegen::Epoch;")?;
+    writeln!(output, "    pub use ::cddl_codegen_runtime::Epoch;")?;
   }
   render_optional_field_helpers(output, plain_presence, encoded_presence);
   if explicit_tags {
@@ -3151,7 +3151,7 @@ fn render_tag_helpers(
   fn render_cbor_choice_budget(output: &mut String) {
     output.push_str(
       r#"
-      pub(super) use ::cddl::codegen::CborChoiceBudget;
+      pub(super) use ::cddl_codegen_runtime::CborChoiceBudget;
 
       #[derive(PartialEq, Eq, PartialOrd, Ord)]
       enum ChoiceWire<'a> {
@@ -4009,7 +4009,14 @@ fn render_buffered_group_deserialize(
     "impl<'de> serde::Deserialize<'de> for {name} {{
     fn deserialize<__CddlD: serde::Deserializer<'de>>(d: __CddlD) -> Result<Self, __CddlD::Error> {{"
   )?;
-  if !numeric {
+  if numeric {
+    writeln!(
+      output,
+      "        if d.is_human_readable() {{
+            return Err(serde::de::Error::custom(\"integer-keyed CDDL group maps require CBOR decoding\"));
+        }}"
+    )?;
+  } else {
     render_text_group_decode(output, name, fields, specs, tag_mod, deny_unknown_fields)?;
   }
   writeln!(
@@ -4993,7 +5000,8 @@ fn render_cbor_choice_body(
     "        if !d.is_human_readable() {{
             let budget = {tag_mod}::CborChoiceBudget::enter().map_err(serde::de::Error::custom)?;
             let value = <ciborium::Value as serde::Deserialize>::deserialize(d)?;
-            budget.charge({tag_mod}::cbor_weight(&value)).map_err(serde::de::Error::custom)?;"
+            let weight = {tag_mod}::cbor_weight(&value);
+            budget.buffer(weight).map_err(serde::de::Error::custom)?;"
   )?;
   if ordered
     .iter()
@@ -5032,11 +5040,7 @@ fn render_cbor_choice_body(
   }
   writeln!(
     output,
-    "            return Err(serde::de::Error::custom(if budget.exhausted() {{
-                \"CBOR choice decoding limit exceeded\"
-            }} else {{
-                \"no matching CDDL alternative\"
-            }}));
+    "            return Err(serde::de::Error::custom(\"no matching CDDL alternative\"));
         }}"
   )?;
   Ok(())
@@ -5063,7 +5067,11 @@ fn render_cbor_payload_arm(
   let payload = variant.decoded_payload();
   writeln!(
     output,
-    "            if {guard} {{ if let Ok(v) = value.deserialized::<{ty}>() {{"
+    "            if {guard} {{
+                budget.charge(weight).map_err(serde::de::Error::custom)?;
+                let decoded = value.deserialized::<{ty}>();
+                budget.check().map_err(serde::de::Error::custom)?;
+                if let Ok(v) = decoded {{"
   )?;
   if checks_native_choice(variant) {
     writeln!(
@@ -5071,7 +5079,11 @@ fn render_cbor_payload_arm(
       "                let candidate = Self::{}({payload});",
       variant.name
     )?;
-    writeln!(output, "                if {tag_mod}::same_choice_wire(&value, &candidate) {{ return Ok(candidate); }}")?;
+    writeln!(
+      output,
+      "                budget.charge(weight).map_err(serde::de::Error::custom)?;
+                if {tag_mod}::same_choice_wire(&value, &candidate) {{ return Ok(candidate); }}"
+    )?;
     writeln!(
       output,
       "                if fallback.is_none() {{ fallback = Some(candidate); }}"
