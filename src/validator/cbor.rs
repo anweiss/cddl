@@ -249,6 +249,8 @@ struct MapEntryCandidates {
 #[derive(Clone, Copy, Eq, Hash, PartialEq)]
 enum MapRowDomain {
   Integer,
+  Unsigned,
+  Negative,
   Text,
   Bytes,
   Bool,
@@ -257,7 +259,9 @@ enum MapRowDomain {
 impl MapRowDomain {
   fn from_token(token: Token<'_>) -> Option<Self> {
     match token {
-      Token::INT | Token::UINT | Token::NINT => Some(Self::Integer),
+      Token::INT => Some(Self::Integer),
+      Token::UINT => Some(Self::Unsigned),
+      Token::NINT => Some(Self::Negative),
       Token::TEXT | Token::TSTR => Some(Self::Text),
       Token::BYTES | Token::BSTR => Some(Self::Bytes),
       Token::BOOL => Some(Self::Bool),
@@ -265,9 +269,20 @@ impl MapRowDomain {
     }
   }
 
-  fn from_value(value: &Value) -> Option<Self> {
+  fn overlaps(self, other: Self) -> bool {
+    self == other
+      || matches!(
+        (self, other),
+        (Self::Integer, Self::Unsigned | Self::Negative)
+          | (Self::Unsigned | Self::Negative, Self::Integer)
+      )
+  }
+
+  fn from_value(value: &Value, all_integers: bool) -> Option<Self> {
     match value {
-      Value::Integer(_) => Some(Self::Integer),
+      Value::Integer(_) if all_integers => Some(Self::Integer),
+      Value::Integer(key) if i128::from(*key) < 0 => Some(Self::Negative),
+      Value::Integer(_) => Some(Self::Unsigned),
       Value::Text(_) => Some(Self::Text),
       Value::Bytes(_) => Some(Self::Bytes),
       Value::Bool(_) => Some(Self::Bool),
@@ -954,7 +969,8 @@ impl<'a> CBORValidator<'a> {
     for entry in entries {
       let mut candidate = checkpoint.clone();
       candidate.errors.clear();
-      visit(&mut candidate, entry)?;
+      let result = visit(&mut candidate, entry);
+      candidate.retain_choice_depth_error(result)?;
       if candidate.errors.is_empty() {
         candidate.errors = checkpoint.errors;
         *self = candidate;
@@ -968,6 +984,17 @@ impl<'a> CBORValidator<'a> {
     self.omitted_map_limit = self.omitted_map_limit.or(incomplete);
     self.extend_unique_errors(errors);
     Ok(false)
+  }
+
+  fn retain_choice_depth_error<T: std::fmt::Debug>(
+    &mut self,
+    result: visitor::Result<Error<T>>,
+  ) -> visitor::Result<Error<T>> {
+    if matches!(result, Err(Error::RecursionLimit { .. })) {
+      self.add_error(MAP_RULE_DEPTH_ERROR.into());
+      return Ok(());
+    }
+    result
   }
 
   #[cfg(feature = "additional-controls")]
@@ -3098,16 +3125,18 @@ impl<'a> CBORValidator<'a> {
       let Some((domain, key, value)) = self.disjoint_map_row_member(entry) else {
         return Ok(false);
       };
-      if domains.insert(domain, (key, value, 0)).is_some() {
+      if domains.keys().any(|other| domain.overlaps(*other)) {
         return Ok(false);
       }
+      domains.insert(domain, (key, value, 0));
     }
     if !self.charge_map_unwrap_work(pairs.len().saturating_mul(2)) {
       return Ok(false);
     }
+    let all_integers = domains.contains_key(&MapRowDomain::Integer);
     for (key, value) in pairs {
       let Some((key_type, value_type, matches)) =
-        MapRowDomain::from_value(key).and_then(|domain| domains.get_mut(&domain))
+        MapRowDomain::from_value(key, all_integers).and_then(|domain| domains.get_mut(&domain))
       else {
         return Ok(false);
       };
@@ -3235,6 +3264,7 @@ impl<'a> CBORValidator<'a> {
       return self.visit_value_member_key_entry(member);
     };
     let mut indices = Vec::new();
+    let mut incomplete_key = None;
     for (index, (key, _)) in pairs.iter().enumerate() {
       if self.claimed_map_entries.contains(&index) {
         continue;
@@ -3242,6 +3272,7 @@ impl<'a> CBORValidator<'a> {
       let (matched, incomplete) =
         self.probe_choice_key::<T>(key, std::slice::from_ref(t1.as_ref()))?;
       if let Some(reason) = incomplete {
+        incomplete_key = incomplete_key.or(Some(reason));
         self.map_pair_limits.entry(index).or_insert(reason);
       }
       if matched {
@@ -3254,7 +3285,7 @@ impl<'a> CBORValidator<'a> {
       MapEntryCandidates {
         indices,
         retry_assignment: true,
-        incomplete: None,
+        incomplete: incomplete_key,
       },
       self.state.data_location.clone(),
     );
@@ -3558,32 +3589,28 @@ impl<'a> CBORValidator<'a> {
         // (a member key, being annotation-only in an array context, does not
         // change this)
         if let Some((ident, args)) = unwrap_operand(&ge.entry_type) {
-          if let Some(args) = args {
-            if let Some(target) =
-              MapUnwrap::from_sequence_entry(&self.state, ident, args, &self.map_unwrap_budget.work)
-                .map_err(|reason| Error::from_validator(self, reason.into()))?
-            {
-              let (group, scope) = match target.enter_sequence(&mut self.state, cursor) {
-                Ok(Some(scope)) => scope,
-                Ok(None) => {
-                  ctx.unwrap_limit = ctx.unwrap_limit.or(target.limit);
-                  return Ok(None);
-                }
-                Err(reason) => {
-                  ctx.unwrap_limit = ctx.unwrap_limit.or(Some(reason));
-                  return Ok(None);
-                }
-              };
-              let result = self.seq_match_group(group, elems, cursor, ctx);
-              scope.restore(&mut self.state);
-              ctx.partial_unwrap_limit = ctx.partial_unwrap_limit.or(target.limit);
-              if matches!(result, Ok(None)) {
+          if let Some(target) =
+            MapUnwrap::from_sequence_entry(&self.state, ident, args, &self.map_unwrap_budget.work)
+              .map_err(|reason| Error::from_validator(self, reason.into()))?
+          {
+            let (group, scope) = match target.enter_sequence(&mut self.state, cursor) {
+              Ok(Some(scope)) => scope,
+              Ok(None) => {
                 ctx.unwrap_limit = ctx.unwrap_limit.or(target.limit);
+                return Ok(None);
               }
-              return result;
+              Err(reason) => {
+                ctx.unwrap_limit = ctx.unwrap_limit.or(Some(reason));
+                return Ok(None);
+              }
+            };
+            let result = self.seq_match_group(group, elems, cursor, ctx);
+            scope.restore(&mut self.state);
+            ctx.partial_unwrap_limit = ctx.partial_unwrap_limit.or(target.limit);
+            if matches!(result, Ok(None)) {
+              ctx.unwrap_limit = ctx.unwrap_limit.or(target.limit);
             }
-          } else if let Some(rule) = unwrap_sequence_rule(self.state.cddl, ident) {
-            return self.seq_match_unwrap(ident, rule, elems, cursor, ctx);
+            return result;
           }
         }
 
@@ -3662,44 +3689,6 @@ impl<'a> CBORValidator<'a> {
     if let Some(prev) = prev_generic_rules {
       self.state.generic_rules = prev;
     }
-    ctx.active_group_refs.pop();
-
-    Ok(result)
-  }
-
-  /// Match an unwrapped rule (~rule, RFC 8610 3.7) as a subsequence: the
-  /// group inside the referenced array/map rule is matched in place
-  fn seq_match_unwrap<T: std::fmt::Debug + 'static>(
-    &mut self,
-    ident: &Identifier<'a>,
-    rule: &'a Rule<'a>,
-    elems: &[Value],
-    cursor: usize,
-    ctx: &mut ArraySeqCtx<'a, ValidationError>,
-  ) -> std::result::Result<Option<usize>, Error<T>>
-  where
-    cbor::Error<T>: From<cbor::Error<std::io::Error>>,
-  {
-    // Guard against recursive unwrap references that would loop without
-    // consuming elements (e.g. a = [~b], b = [~b])
-    let key = (ident.ident, cursor);
-    if ctx.active_group_refs.contains(&key) {
-      return Ok(None);
-    }
-    ctx.active_group_refs.push(key);
-
-    let mut result = None;
-    if let Rule::Type { rule: trule, .. } = rule {
-      for tc in trule.value.type_choices.iter() {
-        if let Type2::Array { group, .. } | Type2::Map { group, .. } = &tc.type1.type2 {
-          result = self.seq_match_group(group, elems, cursor, ctx)?;
-          if result.is_some() || ctx.unwrap_limit.is_some() {
-            break;
-          }
-        }
-      }
-    }
-
     ctx.active_group_refs.pop();
 
     Ok(result)
@@ -3864,7 +3853,7 @@ impl<'a> CBORValidator<'a> {
       let previous = self.map_unwrap_choices.take();
       let result = self.visit_group_choice(choice);
       self.map_unwrap_choices = previous;
-      result?;
+      self.retain_choice_depth_error(result)?;
       let committed = self.errors.is_empty() && {
         let parent_visible = self.check_unclaimed_map_pairs(keys, !retry_uncovered);
         self.errors.is_empty() || (!retry_uncovered && parent_visible)
@@ -3884,8 +3873,9 @@ impl<'a> CBORValidator<'a> {
     let mut parent_visible = false;
     loop {
       self.map_unwrap_choices = Some(search.clone());
-      self.visit_group_choice(choice)?;
+      let result = self.visit_group_choice(choice);
       self.map_unwrap_choices = checkpoint.map_unwrap_choices.clone();
+      self.retain_choice_depth_error(result)?;
       let (blocked, saw_unwrap) = {
         let choices = search.lock().expect("map unwrap choices lock");
         (
@@ -7871,7 +7861,7 @@ mod tests {
       if incomplete {
         assert!(matches!(result, Err(Error::RecursionLimit { .. })));
       } else {
-        assert!(result.is_ok(), "{result:?}");
+        assert!(result.is_ok(), "{:?}", result);
       }
     }
   }
@@ -7910,6 +7900,36 @@ mod tests {
         Visitor::<Error<std::io::Error>>::visit_group_choice(&mut normal, choice),
         Err(Error::RecursionLimit { .. })
       ));
+    }
+  }
+
+  #[test]
+  fn bounded_group_does_not_prevent_an_independent_map_arm() {
+    for (root, incomplete) in [
+      ("{ g }", true),
+      ("{ g // a: uint }", false),
+      ("{ (g // a: uint) }", false),
+      ("{ ~rows }", false),
+    ] {
+      let schema =
+        format!("root = {root}\ng //= (a: uint)\ng //= (b: uint)\nrows = {{ g // a: uint }}");
+      let cddl = crate::cddl_from_str(&schema, true).unwrap();
+      let mut validator = CBORValidator::new(
+        &cddl,
+        Value::Map(vec![(Value::Text("a".into()), Value::Integer(1.into()))]),
+        #[cfg(feature = "additional-controls")]
+        None,
+      );
+      validator.state.visited_rules.extend(
+        (0..MAX_ACTIVE_MAP_RULE_CALLS)
+          .map(|index| format!("#map-rule\0{0}\0\0rule{index}\0{0}", 0)),
+      );
+      let result = Validator::<Error<std::io::Error>>::validate(&mut validator);
+      if incomplete {
+        assert!(matches!(result, Err(Error::RecursionLimit { .. })));
+      } else {
+        assert!(result.is_ok(), "{}: {:?}", root, result);
+      }
     }
   }
 
@@ -7958,6 +7978,44 @@ mod tests {
           Some(MAP_GROUP_TRAVERSAL_ERROR)
         );
       }
+    }
+  }
+
+  #[test]
+  fn repeated_rows_batch_disjoint_signed_key_domains() {
+    let entries = [-3, -2, -1, 0, 1, 2]
+      .iter()
+      .map(|&key| (Value::Integer(key.into()), Value::Text("row".into())))
+      .collect::<Vec<_>>();
+    let keys = entries
+      .iter()
+      .map(|(key, _)| key.clone())
+      .collect::<Vec<_>>();
+    for (member, matches) in [("uint", true), ("int", false)] {
+      let schema = format!("root = {{ * ({member} => tstr, nint => tstr) }}");
+      let cddl = crate::cddl_from_str(&schema, true).unwrap();
+      let Rule::Type { rule, .. } = &cddl.rules[0] else {
+        panic!("expected a root type");
+      };
+      let Type2::Map { group, .. } = &rule.value.type_choices[0].type1.type2 else {
+        panic!("expected a root map");
+      };
+      let mut validator = CBORValidator::new(
+        &cddl,
+        Value::Map(entries.clone()),
+        #[cfg(feature = "additional-controls")]
+        None,
+      );
+      validator.map_group_work = Some(Arc::new(AtomicUsize::new(2 * keys.len())));
+      validator
+        .visit_closed_map_alternatives::<std::io::Error>(group, &keys)
+        .unwrap();
+      assert_eq!(
+        validator.errors.is_empty(),
+        matches,
+        "{:?}",
+        validator.errors
+      );
     }
   }
 

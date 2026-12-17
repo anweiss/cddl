@@ -999,20 +999,6 @@ fn unwrapped_value_group<'a>(entry_type: Type<'a>) -> Group<'a> {
   .into()
 }
 
-#[cfg(any(feature = "json", feature = "cbor"))]
-fn unwrap_sequence_rule<'a>(cddl: &'a CDDL<'a>, ident: &Identifier<'a>) -> Option<&'a Rule<'a>> {
-  let resolved = unwrap_rule_from_ident(cddl, ident)?;
-  let Rule::Type { rule, .. } = resolved else {
-    return None;
-  };
-  rule
-    .value
-    .type_choices
-    .iter()
-    .any(|choice| matches!(choice.type1.type2, Type2::Array { .. } | Type2::Map { .. }))
-    .then_some(resolved)
-}
-
 #[cfg(feature = "cbor")]
 fn uses_map_group_repetition(
   state: &ValidationState<'_>,
@@ -1190,23 +1176,30 @@ impl<'a> MapUnwrap<'a> {
   fn from_sequence_entry(
     state: &ValidationState<'a>,
     ident: &Identifier<'a>,
-    args: &GenericArgs<'a>,
+    args: Option<&GenericArgs<'a>>,
     work: &MapUnwrapWork<'a>,
   ) -> Result<Option<Arc<Self>>, &'static str> {
-    let target = Self::keep_limit(
-      if let Some(operand) = inline_unwrap_operand(ident, Some(args)) {
-        work.resolve(
-          state.cddl,
-          ident,
-          std::slice::from_ref(operand),
-          MapUnwrapMode::Sequence,
-        )
-      } else {
-        resolved_generic_args(state, args)
-          .map_err(|()| "map unwrap generic argument resolution limit exceeded")
-          .and_then(|args| work.resolve(state.cddl, ident, &args, MapUnwrapMode::Sequence))
-      },
-    )?;
+    let target = Self::keep_limit(if let Some(operand) = inline_unwrap_operand(ident, args) {
+      work.resolve(
+        state.cddl,
+        ident,
+        std::slice::from_ref(operand),
+        MapUnwrapMode::Sequence,
+      )
+    } else {
+      args
+        .map(|args| resolved_generic_args(state, args))
+        .transpose()
+        .map_err(|()| "map unwrap generic argument resolution limit exceeded")
+        .and_then(|args| {
+          work.resolve(
+            state.cddl,
+            ident,
+            &args.unwrap_or_default(),
+            MapUnwrapMode::Sequence,
+          )
+        })
+    })?;
     Ok((target.group.is_some() || target.limit.is_some()).then_some(target))
   }
 

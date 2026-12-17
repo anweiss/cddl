@@ -133,10 +133,14 @@ fn a_required_cbor_controlled_key_keeps_an_incomplete_key_match() {
   let data = Value::Map(vec![(Value::Map(vec![]), Value::Text("ok".into()))]);
   let mut bytes = Vec::new();
   ciborium::into_writer(&data, &mut bytes).unwrap();
-  for occurrence in ["", "+"] {
+  for member in [
+    "({} .eq { ~row }) => tstr",
+    "+ ({} .eq { ~row }) => tstr",
+    "+ ~repeated",
+  ] {
     let schema = format!(
-      "r = {{ * any => any }} .ne {{ {occurrence} ({{}} .eq {{ ~row }}) => tstr, * any => any }}\n\
-       row = {{}} .eq {{}}"
+      "r = {{ * any => any }} .ne {{ {member}, * any => any }}\n\
+       row = {{}} .eq {{}}\nrepeated = {{ ({{}} .eq {{ ~row }}) => tstr }}"
     );
     let error = cddl::validate_cbor_from_slice(
       &schema,
@@ -147,7 +151,8 @@ fn a_required_cbor_controlled_key_keeps_an_incomplete_key_match() {
     .unwrap_err();
     assert!(
       error.to_string().contains("validation incomplete"),
-      "{error}"
+      "{}",
+      error
     );
   }
 }
@@ -509,6 +514,8 @@ fn controlled_container_unwraps_are_inconclusive_in_all_positions() {
       "r = [* int] .ne box<m>\nbox<T> = [~T]\nm = [int] .eq [1]",
       "[1]",
     ),
+    ("r = [~m]\nm = [int] .eq [1]", "[2]"),
+    ("r = [~m // int]\nm = alias\nalias = [int] .eq [1]", "[2]"),
     ("r = { ~m }\nm = [a: int] .eq [a: 1]", r#"{"a":1}"#),
   ] {
     check_limit(

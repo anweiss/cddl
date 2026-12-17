@@ -3159,36 +3159,32 @@ impl<'a> JSONValidator<'a> {
         // (a member key, being annotation-only in an array context, does not
         // change this)
         if let Some((ident, args)) = unwrap_operand(&ge.entry_type) {
-          if let Some(args) = args {
-            if let Some(target) = MapUnwrap::from_sequence_entry(
-              &self.state,
-              ident,
-              args,
-              &self.map_replay_budget.unwrap_work,
-            )
-            .map_err(|reason| Error::from_validator(self, reason.into()))?
-            {
-              let (group, scope) = match target.enter_sequence(&mut self.state, cursor) {
-                Ok(Some(scope)) => scope,
-                Ok(None) => {
-                  ctx.unwrap_limit = ctx.unwrap_limit.or(target.limit);
-                  return Ok(None);
-                }
-                Err(reason) => {
-                  ctx.unwrap_limit = ctx.unwrap_limit.or(Some(reason));
-                  return Ok(None);
-                }
-              };
-              let result = self.seq_match_group(group, elems, cursor, ctx);
-              scope.restore(&mut self.state);
-              ctx.partial_unwrap_limit = ctx.partial_unwrap_limit.or(target.limit);
-              if matches!(result, Ok(None)) {
+          if let Some(target) = MapUnwrap::from_sequence_entry(
+            &self.state,
+            ident,
+            args,
+            &self.map_replay_budget.unwrap_work,
+          )
+          .map_err(|reason| Error::from_validator(self, reason.into()))?
+          {
+            let (group, scope) = match target.enter_sequence(&mut self.state, cursor) {
+              Ok(Some(scope)) => scope,
+              Ok(None) => {
                 ctx.unwrap_limit = ctx.unwrap_limit.or(target.limit);
+                return Ok(None);
               }
-              return result;
+              Err(reason) => {
+                ctx.unwrap_limit = ctx.unwrap_limit.or(Some(reason));
+                return Ok(None);
+              }
+            };
+            let result = self.seq_match_group(group, elems, cursor, ctx);
+            scope.restore(&mut self.state);
+            ctx.partial_unwrap_limit = ctx.partial_unwrap_limit.or(target.limit);
+            if matches!(result, Ok(None)) {
+              ctx.unwrap_limit = ctx.unwrap_limit.or(target.limit);
             }
-          } else if let Some(rule) = unwrap_sequence_rule(self.state.cddl, ident) {
-            return self.seq_match_unwrap(ident, rule, elems, cursor, ctx);
+            return result;
           }
         }
 
@@ -3264,41 +3260,6 @@ impl<'a> JSONValidator<'a> {
     if let Some(prev) = prev_generic_rules {
       self.state.generic_rules = prev;
     }
-    ctx.active_group_refs.pop();
-
-    Ok(result)
-  }
-
-  /// Match an unwrapped rule (~rule, RFC 8610 3.7) as a subsequence: the
-  /// group inside the referenced array/map rule is matched in place
-  fn seq_match_unwrap(
-    &mut self,
-    ident: &Identifier<'a>,
-    rule: &'a Rule<'a>,
-    elems: &[Value],
-    cursor: usize,
-    ctx: &mut ArraySeqCtx<'a, ValidationError>,
-  ) -> std::result::Result<Option<usize>, Error> {
-    // Guard against recursive unwrap references that would loop without
-    // consuming elements (e.g. a = [~b], b = [~b])
-    let key = (ident.ident, cursor);
-    if ctx.active_group_refs.contains(&key) {
-      return Ok(None);
-    }
-    ctx.active_group_refs.push(key);
-
-    let mut result = None;
-    if let Rule::Type { rule: trule, .. } = rule {
-      for tc in trule.value.type_choices.iter() {
-        if let Type2::Array { group, .. } | Type2::Map { group, .. } = &tc.type1.type2 {
-          result = self.seq_match_group(group, elems, cursor, ctx)?;
-          if result.is_some() || ctx.unwrap_limit.is_some() {
-            break;
-          }
-        }
-      }
-    }
-
     ctx.active_group_refs.pop();
 
     Ok(result)
