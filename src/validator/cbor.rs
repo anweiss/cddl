@@ -243,6 +243,7 @@ struct SingleMapEntryClaim<'a> {
 struct MapEntryCandidates {
   indices: Vec<usize>,
   retry_assignment: bool,
+  incomplete: Option<&'static str>,
 }
 
 #[derive(Clone, Copy, Eq, Hash, PartialEq)]
@@ -1175,6 +1176,7 @@ impl<'a> CBORValidator<'a> {
     let (min, max) = occurrence_bounds(self.state.occurrence);
     let single_cut = max == Some(1) && self.state.is_cut_present;
     let mut candidates = Vec::new();
+    let mut key_limit = None;
     for (index, (key, value)) in entries.iter().enumerate() {
       if !Self::is_unconsumed_map_entry(index, &self.claimed_map_entries) {
         continue;
@@ -1189,6 +1191,7 @@ impl<'a> CBORValidator<'a> {
         }
         candidates.push(index);
       } else if let Some(reason) = incomplete {
+        key_limit = key_limit.or(Some(reason));
         self.map_pair_limits.entry(index).or_insert(reason);
       }
     }
@@ -1196,10 +1199,14 @@ impl<'a> CBORValidator<'a> {
       self.map_entry_candidates = Some(MapEntryCandidates {
         indices: candidates,
         retry_assignment: true,
+        incomplete: key_limit,
       });
     } else if self.claim_held_map_control_key::<T>(target, controller, control)? {
       return Ok(());
     } else if min != 0 {
+      if let Some(reason) = key_limit {
+        self.add_error(reason.into());
+      }
       self.add_error(format!(
         "map requires entry key matching {} {} {}",
         target, control, controller
@@ -1964,7 +1971,7 @@ impl<'a> CBORValidator<'a> {
     if max != Some(1) {
       return self.validate_repeating_member_values::<T>(
         entry,
-        candidates.indices,
+        candidates,
         current_location,
         (min, max),
       );
@@ -1972,6 +1979,7 @@ impl<'a> CBORValidator<'a> {
     self.state.occurrence = None;
     let is_cut = Self::member_key_has_cut(entry);
     let mut value_errors = Vec::new();
+    let mut incomplete = candidates.incomplete;
     for index in candidates.indices {
       let Value::Map(entries) = &self.cbor else {
         return Ok(());
@@ -1983,6 +1991,7 @@ impl<'a> CBORValidator<'a> {
         self.errors.extend(errors);
         return Ok(());
       }
+      incomplete = incomplete.or_else(|| first_map_unwrap_limit(&errors));
       self.defer_map_pair_limit(index, &errors);
       if value_errors.is_empty() {
         value_errors = errors;
@@ -1992,6 +2001,9 @@ impl<'a> CBORValidator<'a> {
       return Ok(());
     }
     if min != 0 {
+      if let Some(reason) = incomplete.filter(|_| first_map_unwrap_limit(&value_errors).is_none()) {
+        self.add_error(reason.into());
+      }
       if value_errors.is_empty() {
         self.add_error(format!("map requires entry matching {}", entry.entry_type));
       } else {
@@ -2049,7 +2061,7 @@ impl<'a> CBORValidator<'a> {
   fn validate_repeating_member_values<T: std::fmt::Debug + 'static>(
     &mut self,
     entry: &ValueMemberKeyEntry<'a>,
-    candidates: Vec<usize>,
+    candidates: MapEntryCandidates,
     current_location: String,
     (min, max): (usize, Option<usize>),
   ) -> visitor::Result<Error<T>>
@@ -2058,9 +2070,9 @@ impl<'a> CBORValidator<'a> {
   {
     let max_matches = max.unwrap_or(usize::MAX);
     let mut match_count = 0;
-    let mut incomplete = None;
+    let mut incomplete = candidates.incomplete;
 
-    for entry_index in candidates {
+    for entry_index in candidates.indices {
       if match_count == max_matches {
         break;
       }
@@ -3242,6 +3254,7 @@ impl<'a> CBORValidator<'a> {
       MapEntryCandidates {
         indices,
         retry_assignment: true,
+        incomplete: None,
       },
       self.state.data_location.clone(),
     );
@@ -3999,6 +4012,11 @@ where
         .errors
         .iter()
         .find_map(|e| map_unwrap_limit_reason(&e.reason));
+      if limit == Some(MAP_RULE_DEPTH_ERROR) {
+        return Err(Error::RecursionLimit {
+          limit: MAX_ACTIVE_MAP_RULE_CALLS,
+        });
+      }
       if let Some(reason) = limit {
         return Err(Error::MapUnwrapLimit {
           reason,
@@ -4088,14 +4106,14 @@ where
 
   fn visit_type1(&mut self, t: &Type1<'a>) -> visitor::Result<Error<T>> {
     let control = self.state.ctrl;
-    match walk_type1(self, t) {
-      Err(Error::MapUnwrapLimit { reason, .. }) => {
-        self.state.ctrl = control;
-        self.add_error(reason.into());
-        Ok(())
-      }
-      result => result,
-    }
+    let reason = match walk_type1(self, t) {
+      Err(Error::MapUnwrapLimit { reason, .. }) => reason,
+      Err(Error::RecursionLimit { .. }) => MAP_RULE_DEPTH_ERROR,
+      result => return result,
+    };
+    self.state.ctrl = control;
+    self.add_error(reason.into());
+    Ok(())
   }
 
   fn visit_type(&mut self, t: &Type<'a>) -> visitor::Result<Error<T>> {
@@ -6313,6 +6331,7 @@ where
               self.map_entry_candidates = Some(MapEntryCandidates {
                 indices: map_entry_candidates,
                 retry_assignment: false,
+                incomplete: None,
               });
               return Ok(());
             }
@@ -7826,10 +7845,35 @@ mod tests {
     limited.state.visited_rules.extend(
       (0..MAX_ACTIVE_MAP_RULE_CALLS).map(|index| format!("#map-rule\0{0}\0\0rule{index}\0{0}", 0)),
     );
-    assert!(matches!(
-      Visitor::<Error<std::io::Error>>::visit_type(&mut limited, &rule.value),
-      Err(Error::RecursionLimit { .. })
-    ));
+    Visitor::<Error<std::io::Error>>::visit_type(&mut limited, &rule.value).unwrap();
+    assert_eq!(
+      first_map_unwrap_limit(&limited.errors),
+      Some(MAP_RULE_DEPTH_ERROR)
+    );
+  }
+
+  #[test]
+  fn bounded_alias_does_not_prevent_an_independent_map_match() {
+    for (root, incomplete) in [("alias", true), ("alias / {}", false)] {
+      let schema = format!("root = {root}\nalias = {{}}");
+      let cddl = crate::cddl_from_str(&schema, true).unwrap();
+      let mut validator = CBORValidator::new(
+        &cddl,
+        Value::Map(Vec::new()),
+        #[cfg(feature = "additional-controls")]
+        None,
+      );
+      validator.state.visited_rules.extend(
+        (0..MAX_ACTIVE_MAP_RULE_CALLS)
+          .map(|index| format!("#map-rule\0{0}\0\0rule{index}\0{0}", 0)),
+      );
+      let result = Validator::<Error<std::io::Error>>::validate(&mut validator);
+      if incomplete {
+        assert!(matches!(result, Err(Error::RecursionLimit { .. })));
+      } else {
+        assert!(result.is_ok(), "{result:?}");
+      }
+    }
   }
 
   #[test]

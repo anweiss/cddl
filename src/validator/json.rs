@@ -1310,9 +1310,8 @@ impl<'a> JSONValidator<'a> {
       count += 1;
     }
     if count < min {
-      if let Some(reason) = self.deferred_map_errors[deferred_start..]
-        .iter()
-        .find_map(|(_, error)| map_unwrap_limit_reason(&error.reason))
+      if let Some(reason) = self
+        .deferred_candidate_limit(deferred_start)
         .filter(|_| first_map_unwrap_limit(&value_errors).is_none())
       {
         self.add_error(reason.into());
@@ -1504,7 +1503,7 @@ impl<'a> JSONValidator<'a> {
     let max_matches = Self::repeating_member_upper_bound(entry).unwrap_or(usize::MAX);
     let min = occurrence_bounds(entry.occur.as_ref().map(|occurrence| occurrence.occur)).0;
     let mut match_count = 0;
-    let mut incomplete = None;
+    let deferred_start = self.deferred_map_errors.len();
 
     for (key, value) in candidates {
       if match_count >= max_matches {
@@ -1542,12 +1541,14 @@ impl<'a> JSONValidator<'a> {
         self.errors.extend(jv.errors);
         break;
       } else {
-        incomplete = incomplete.or_else(|| first_map_unwrap_limit(&jv.errors));
         self.defer_optional_value_errors(entry, Some(&key), &jv.errors);
       }
     }
 
-    if let Some(reason) = incomplete.filter(|_| match_count < min) {
+    if let Some(reason) = self
+      .deferred_candidate_limit(deferred_start)
+      .filter(|_| match_count < min)
+    {
       self.add_error(reason.into());
     }
     self.validate_repeating_member_count(entry, match_count);
@@ -1654,6 +1655,12 @@ impl<'a> JSONValidator<'a> {
         .deferred_map_errors
         .push((key.to_owned(), error.clone()));
     }
+  }
+
+  fn deferred_candidate_limit(&self, start: usize) -> Option<&'static str> {
+    self.deferred_map_errors[start..]
+      .iter()
+      .find_map(|(_, error)| map_unwrap_limit_reason(&error.reason))
   }
 
   fn rollback_optional_map_checkpoint(&mut self, checkpoint: MapCheckpoint<'a>) {

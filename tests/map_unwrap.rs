@@ -118,6 +118,41 @@ fn incomplete_numeric_controller_does_not_hide_an_independent_arm() {
 }
 
 #[test]
+fn a_required_batched_unwrap_keeps_an_incomplete_key_match() {
+  let rules =
+    "row = {(box<bad> / \"b\") => bool}\nbox<T> = ~T\nbad = #6.100(tstr) .eq #6.100(tstr)";
+  let schema = format!("r = {{ * tstr => any }} .ne {{ + ~row, * tstr => any }}\n{rules}");
+  check_limit(&schema, r#"{"a":true}"#, "validation incomplete");
+  check_limit(&schema, r#"{"a":true,"b":false}"#, "must not match");
+}
+
+#[test]
+fn a_required_cbor_controlled_key_keeps_an_incomplete_key_match() {
+  use ciborium::value::Value;
+
+  let data = Value::Map(vec![(Value::Map(vec![]), Value::Text("ok".into()))]);
+  let mut bytes = Vec::new();
+  ciborium::into_writer(&data, &mut bytes).unwrap();
+  for occurrence in ["", "+"] {
+    let schema = format!(
+      "r = {{ * any => any }} .ne {{ {occurrence} ({{}} .eq {{ ~row }}) => tstr, * any => any }}\n\
+       row = {{}} .eq {{}}"
+    );
+    let error = cddl::validate_cbor_from_slice(
+      &schema,
+      &bytes,
+      #[cfg(feature = "additional-controls")]
+      None,
+    )
+    .unwrap_err();
+    assert!(
+      error.to_string().contains("validation incomplete"),
+      "{error}"
+    );
+  }
+}
+
+#[test]
 fn cbor_map_key_conjunction_matches_both_operands_on_one_pair() {
   use ciborium::value::Value;
 

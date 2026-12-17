@@ -738,6 +738,9 @@ const MAP_UNWRAP_CACHE_SIZE: usize = 32;
 const MAP_UNWRAP_DEPTH_ERROR: &str = "map unwrap recursion limit exceeded";
 
 #[cfg(any(feature = "json", feature = "cbor"))]
+const MAP_RULE_DEPTH_ERROR: &str = "map rule recursion limit exceeded";
+
+#[cfg(any(feature = "json", feature = "cbor"))]
 const MAP_UNWRAP_TRAVERSAL_ERROR: &str = "map unwrap traversal limit exceeded";
 
 #[cfg(any(feature = "json", feature = "cbor"))]
@@ -747,6 +750,7 @@ const MAP_GROUP_TRAVERSAL_ERROR: &str = "map group traversal limit exceeded";
 fn map_unwrap_limit_reason(reason: &str) -> Option<&'static str> {
   [
     MAP_UNWRAP_DEPTH_ERROR,
+    MAP_RULE_DEPTH_ERROR,
     MAP_UNWRAP_TRAVERSAL_ERROR,
     MAP_GROUP_TRAVERSAL_ERROR,
     "map unwrap work limit exceeded",
