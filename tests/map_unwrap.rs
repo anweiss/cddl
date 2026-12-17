@@ -90,6 +90,58 @@ fn map_inequality_inverts_the_complete_controller_match() {
 }
 
 #[test]
+fn a_required_repetition_keeps_an_incomplete_value_match() {
+  for key in ["tstr", "(tstr / uint)"] {
+    for (member, data) in [
+      ("box<row>", r#"{"a":{}}"#),
+      ("[box<row>]", r#"{"a":[{}],"b":false}"#),
+    ] {
+      let schema = format!(
+        "r = {{ * tstr => any }} .ne {{ + {key} => {member}, * tstr => any // missing: bool }}\n\
+         box<T> = ~T\nrow = {{}} .eq {{}}"
+      );
+      check_limit(&schema, data, "validation incomplete");
+    }
+  }
+}
+
+#[test]
+fn incomplete_numeric_controller_does_not_hide_an_independent_arm() {
+  let rules = "box<T> = ~T\nrow = #6.100(uint) .eq #6.100(uint)";
+  let partial = "uint .lt (1 .ne box<row>)";
+  check_limit(
+    &format!("r = {partial}\n{rules}"),
+    "0",
+    "validation incomplete",
+  );
+  check(&format!("r = ({partial}) / uint\n{rules}"), "0", true);
+}
+
+#[test]
+fn cbor_map_key_conjunction_matches_both_operands_on_one_pair() {
+  use ciborium::value::Value;
+
+  let key = |n: i32| Value::Map(vec![(Value::Text("a".into()), Value::Integer(n.into()))]);
+  for control in [".and", ".within"] {
+    for (second, key_number, valid) in [("2", 2, false), ("1", 1, true)] {
+      let schema = format!(
+        "r = {{ (({{ a: int }} .eq {{ a: 1 }}) {control} ({{ a: int }} .eq {{ a: {second} }})) => tstr }}"
+      );
+      let value = Value::Map(vec![(key(key_number), Value::Text("ok".into()))]);
+      let mut bytes = Vec::new();
+      ciborium::into_writer(&value, &mut bytes).unwrap();
+      let result = cddl::validate_cbor_from_slice(
+        &schema,
+        &bytes,
+        #[cfg(feature = "additional-controls")]
+        None,
+      );
+      assert_eq!(result.is_ok(), valid, "{schema}: {result:?}");
+    }
+  }
+}
+
+#[test]
 fn negated_map_choices_require_complete_coverage() {
   for controller in [
     "{ a: int // a: int, b: 2 }",
@@ -759,6 +811,8 @@ fn unwrapped_map_cut_is_local_to_its_group_alternative() {
   let rules = "r = { ~row }\nrow = ";
   for (body, valid) in [
     (r#"{ ? ("a" / "b") ^ => uint, * tstr => tstr }"#, false),
+    (r#"{ * tstr ^ => uint, * tstr => tstr }"#, false),
+    (r#"{ * tstr ^ => uint // * tstr => tstr }"#, true),
     (r#"{ ? ("a" / "b") => uint, * tstr => tstr }"#, true),
     (r#"{ ("a" / "b") ^ => uint // * tstr => tstr }"#, true),
   ] {
@@ -1006,6 +1060,17 @@ fn generic_unwrap_keeps_prelude_tag_payloads() {
     check(&sequence, r#"["plain payload",true]"#, true);
     check(&sequence, "[1,true]", true);
     check(&sequence, "[false,true]", false);
+  }
+
+  #[test]
+  fn sequence_unwrap_distinguishes_generic_arguments_and_prelude_priority() {
+    let schema = "r = box<m<int>>\nbox<T> = [~T]\nm<T> = [T] / [~m<[T]>]";
+    for data in ["[1]", "[[1]]", "[[[1]]]"] {
+      check(schema, data, true);
+    }
+    let schema = "r = box<tdate>\nbox<T> = [~T, bool]\ntdate /= [tstr, tstr]";
+    check(schema, r#"["a",true]"#, true);
+    check(schema, r#"["a","b",true]"#, false);
   }
   let schema = "r = box<tdate>\nbox<T> = [~T, bool]\ntdate /= [int]";
   check(schema, "[1,true]", true);

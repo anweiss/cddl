@@ -1174,9 +1174,10 @@ impl<'a> CBORValidator<'a> {
     };
     let (min, max) = occurrence_bounds(self.state.occurrence);
     let single_cut = max == Some(1) && self.state.is_cut_present;
+    let maps_only = matches!(control, ControlOperator::EQ | ControlOperator::NE);
     let mut candidates = Vec::new();
     for (index, (key, value)) in entries.iter().enumerate() {
-      if !matches!(key, Value::Map(_))
+      if (maps_only && !matches!(key, Value::Map(_)))
         || !Self::is_unconsumed_map_entry(index, &self.claimed_map_entries)
       {
         continue;
@@ -1224,10 +1225,10 @@ impl<'a> CBORValidator<'a> {
   {
     let mut probe = self.new_with_recursion_state(key.clone());
     probe.state.data_location = key_probe_location(&self.state.data_location, key);
-    if control == ControlOperator::EQ {
-      probe.validate_equality_control::<T>(target, controller)?;
-    } else {
-      probe.validate_map_inequality::<T>(target, controller)?;
+    match control {
+      ControlOperator::EQ => probe.validate_equality_control::<T>(target, controller)?,
+      ControlOperator::NE => probe.validate_map_inequality::<T>(target, controller)?,
+      _ => probe.visit_control_operator(target, control, controller)?,
     }
     Ok((
       probe.errors.is_empty(),
@@ -1607,6 +1608,7 @@ impl<'a> CBORValidator<'a> {
     let mut cut_committed = false;
     let mut value_errors = Vec::new();
     let mut fallback = None;
+    let mut incomplete_attempt = None;
     for (index, (key, value)) in entries.iter().enumerate() {
       if max.is_some_and(|max| count >= max) {
         break;
@@ -1616,6 +1618,7 @@ impl<'a> CBORValidator<'a> {
       }
       let (matched, incomplete) = self.probe_choice_key::<T>(key, alternatives)?;
       if let Some(reason) = incomplete {
+        incomplete_attempt = incomplete_attempt.or(Some(reason));
         self.map_pair_limits.entry(index).or_insert(reason);
       }
       if !matched {
@@ -1631,6 +1634,7 @@ impl<'a> CBORValidator<'a> {
         self.errors.extend(errors);
       } else {
         fallback.get_or_insert(index);
+        incomplete_attempt = incomplete_attempt.or_else(|| first_map_unwrap_limit(&errors));
         self.defer_map_pair_limit(index, &errors);
         value_errors = errors;
       }
@@ -1644,16 +1648,28 @@ impl<'a> CBORValidator<'a> {
       count += 1;
     }
     if count < min {
-      if value_errors.is_empty() {
-        self.add_error(format!("map requires entry key of type {}", key_type));
-      } else {
-        self.errors.append(&mut value_errors);
-      }
+      self.report_missing_choice_key(key_type, value_errors, incomplete_attempt);
     }
     if occurrence.is_some() {
       self.state.occurrence = None;
     }
     Ok(())
+  }
+
+  fn report_missing_choice_key(
+    &mut self,
+    key_type: &Type1<'a>,
+    value_errors: Vec<ValidationError>,
+    incomplete: Option<&'static str>,
+  ) {
+    if let Some(reason) = incomplete.filter(|_| first_map_unwrap_limit(&value_errors).is_none()) {
+      self.add_error(reason.into());
+    }
+    if value_errors.is_empty() {
+      self.add_error(format!("map requires entry key of type {}", key_type));
+    } else {
+      self.errors.extend(value_errors);
+    }
   }
 
   /// Retry a single-occurrence member that matched no pair through the
@@ -2044,6 +2060,7 @@ impl<'a> CBORValidator<'a> {
   {
     let max_matches = max.unwrap_or(usize::MAX);
     let mut match_count = 0;
+    let mut incomplete = None;
 
     for entry_index in candidates {
       if match_count == max_matches {
@@ -2086,11 +2103,15 @@ impl<'a> CBORValidator<'a> {
         self.errors.append(&mut cv.errors);
         break;
       } else {
+        incomplete = incomplete.or_else(|| first_map_unwrap_limit(&cv.errors));
         self.defer_map_pair_limit(entry_index, &cv.errors);
       }
     }
 
     if match_count < min {
+      if let Some(reason) = incomplete {
+        self.add_error(reason.into());
+      }
       let key = entry.member_key.as_ref().map(ToString::to_string);
       let key = key.as_deref().unwrap_or("member");
       self.add_error(format!("expected at least {min} entries matching {key}"));
@@ -3526,18 +3547,21 @@ impl<'a> CBORValidator<'a> {
         // (a member key, being annotation-only in an array context, does not
         // change this)
         if let Some((ident, args)) = unwrap_operand(&ge.entry_type) {
-          if let Some(operand) = inline_unwrap_operand(ident, args) {
-            if let Some(target) = MapUnwrap::from_inline_sequence(
-              &self.state,
-              ident,
-              operand,
-              &self.map_unwrap_budget.work,
-            )
-            .map_err(|reason| Error::from_validator(self, reason.into()))?
+          if let Some(args) = args {
+            if let Some(target) =
+              MapUnwrap::from_sequence_entry(&self.state, ident, args, &self.map_unwrap_budget.work)
+                .map_err(|reason| Error::from_validator(self, reason.into()))?
             {
-              let Some((group, scope)) = target.enter_sequence(&mut self.state, cursor) else {
-                ctx.unwrap_limit = ctx.unwrap_limit.or(target.limit);
-                return Ok(None);
+              let (group, scope) = match target.enter_sequence(&mut self.state, cursor) {
+                Ok(Some(scope)) => scope,
+                Ok(None) => {
+                  ctx.unwrap_limit = ctx.unwrap_limit.or(target.limit);
+                  return Ok(None);
+                }
+                Err(reason) => {
+                  ctx.unwrap_limit = ctx.unwrap_limit.or(Some(reason));
+                  return Ok(None);
+                }
               };
               let result = self.seq_match_group(group, elems, cursor, ctx);
               scope.restore(&mut self.state);
@@ -3548,7 +3572,7 @@ impl<'a> CBORValidator<'a> {
               return result;
             }
           } else if let Some(rule) = unwrap_sequence_rule(self.state.cddl, ident) {
-            return self.seq_match_unwrap(ident, args, rule, elems, cursor, ctx);
+            return self.seq_match_unwrap(ident, rule, elems, cursor, ctx);
           }
         }
 
@@ -3637,7 +3661,6 @@ impl<'a> CBORValidator<'a> {
   fn seq_match_unwrap<T: std::fmt::Debug + 'static>(
     &mut self,
     ident: &Identifier<'a>,
-    generic_args: Option<&GenericArgs<'a>>,
     rule: &'a Rule<'a>,
     elems: &[Value],
     cursor: usize,
@@ -3654,31 +3677,6 @@ impl<'a> CBORValidator<'a> {
     }
     ctx.active_group_refs.push(key);
 
-    // Snapshot generic state so args registered for this (possibly failing,
-    // speculative) descent don't leak into sibling alternatives or later
-    // iterations
-    let prev_eval = self.state.eval_generic_rule;
-    let prev_generic_rules = generic_args.map(|_| self.state.generic_rules.clone());
-    if let Some(ga) = generic_args {
-      let resolved_args = self.resolve_generic_arguments(ga)?;
-      if let Some(gr) = self
-        .state
-        .generic_rules
-        .iter_mut()
-        .find(|gr| gr.name == ident.ident)
-      {
-        gr.args.extend(resolved_args);
-      } else if let Some(params) = generic_params_from_rule(rule) {
-        self.state.generic_rules.push(GenericRule {
-          name: ident.ident,
-          params,
-          args: resolved_args,
-        });
-      }
-
-      self.state.eval_generic_rule = Some(ident.ident);
-    }
-
     let mut result = None;
     if let Rule::Type { rule: trule, .. } = rule {
       for tc in trule.value.type_choices.iter() {
@@ -3691,10 +3689,6 @@ impl<'a> CBORValidator<'a> {
       }
     }
 
-    self.state.eval_generic_rule = prev_eval;
-    if let Some(prev) = prev_generic_rules {
-      self.state.generic_rules = prev;
-    }
     ctx.active_group_refs.pop();
 
     Ok(result)
@@ -4094,6 +4088,18 @@ where
     self.visit_group_entry(&gr.entry)
   }
 
+  fn visit_type1(&mut self, t: &Type1<'a>) -> visitor::Result<Error<T>> {
+    let control = self.state.ctrl;
+    match walk_type1(self, t) {
+      Err(Error::MapUnwrapLimit { reason, .. }) => {
+        self.state.ctrl = control;
+        self.add_error(reason.into());
+        Ok(())
+      }
+      result => result,
+    }
+  }
+
   fn visit_type(&mut self, t: &Type<'a>) -> visitor::Result<Error<T>> {
     if t.type_choices.len() > 1 {
       self.state.is_multi_type_choice = true;
@@ -4462,6 +4468,9 @@ where
         }
       },
       ControlOperator::AND => {
+        if self.state.is_member_key && matches!(self.cbor, Value::Map(_)) {
+          return self.validate_map_control_keys::<T>(target, controller, ctrl);
+        }
         self.state.ctrl = Some(ctrl);
         if !numeric_target_validated {
           self.visit_intersection_operand(target)?;
@@ -4471,6 +4480,9 @@ where
         Ok(())
       }
       ControlOperator::WITHIN => {
+        if self.state.is_member_key && matches!(self.cbor, Value::Map(_)) {
+          return self.validate_map_control_keys::<T>(target, controller, ctrl);
+        }
         self.state.ctrl = Some(ctrl);
         let error_count = self.errors.len();
         if !numeric_target_validated {

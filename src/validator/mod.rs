@@ -1183,18 +1183,26 @@ impl<'a> MapUnwrap<'a> {
     })
   }
 
-  fn from_inline_sequence(
+  fn from_sequence_entry(
     state: &ValidationState<'a>,
     ident: &Identifier<'a>,
-    operand: &Type1<'a>,
+    args: &GenericArgs<'a>,
     work: &MapUnwrapWork<'a>,
   ) -> Result<Option<Arc<Self>>, &'static str> {
-    let target = Self::keep_limit(work.resolve(
-      state.cddl,
-      ident,
-      std::slice::from_ref(operand),
-      MapUnwrapMode::Sequence,
-    ))?;
+    let target = Self::keep_limit(
+      if let Some(operand) = inline_unwrap_operand(ident, Some(args)) {
+        work.resolve(
+          state.cddl,
+          ident,
+          std::slice::from_ref(operand),
+          MapUnwrapMode::Sequence,
+        )
+      } else {
+        resolved_generic_args(state, args)
+          .map_err(|()| "map unwrap generic argument resolution limit exceeded")
+          .and_then(|args| work.resolve(state.cddl, ident, &args, MapUnwrapMode::Sequence))
+      },
+    )?;
     Ok((target.group.is_some() || target.limit.is_some()).then_some(target))
   }
 
@@ -1202,15 +1210,29 @@ impl<'a> MapUnwrap<'a> {
     &self,
     state: &mut ValidationState<'a>,
     cursor: usize,
-  ) -> Option<(&Group<'a>, MapUnwrapScope<'a>)> {
-    let marker = format!(
-      "#sequence-unwrap\0{}\0{}\0{cursor}",
-      self.identity, state.data_location
-    );
+  ) -> Result<Option<(&Group<'a>, MapUnwrapScope<'a>)>, &'static str> {
+    let location = &state.data_location;
+    let prefix = format!("#sequence-unwrap\0{}\0{location}\0", location.len());
+    let marker = format!("{prefix}{}\0{cursor}", self.identity);
     if state.visited_rules.contains(&marker) {
-      return None;
+      return Ok(None);
     }
-    Some((self.group.as_deref()?, Self::enter(state, marker)))
+    if state
+      .visited_rules
+      .iter()
+      .filter(|rule| rule.starts_with(&prefix))
+      .take(MAX_MAP_UNWRAP_DEPTH)
+      .count()
+      == MAX_MAP_UNWRAP_DEPTH
+    {
+      return Err(MAP_UNWRAP_DEPTH_ERROR);
+    }
+    Ok(
+      self
+        .group
+        .as_deref()
+        .map(|group| (group, Self::enter(state, marker))),
+    )
   }
 
   fn from_entry(
@@ -1421,22 +1443,6 @@ impl<'a> MapUnwrapExpansion<'a, '_> {
       .iter()
       .copied()
       .find(|rule| !rule.is_type_choice_alternate);
-    if args.is_empty() && name.socket.is_none() && base.is_none() {
-      if let Some(type2) = crate::ast::tag_from_token(&lookup_ident(name.ident)) {
-        self.pending.push((
-          Some(Cow::Owned(Type1 {
-            type2,
-            operator: None,
-            #[cfg(feature = "ast-span")]
-            span: name.span,
-            #[cfg(feature = "ast-comments")]
-            comments_after_type: None,
-          })),
-          depth,
-          inner_unwraps,
-        ));
-      }
-    }
     let inherited = base
       .and_then(|rule| rule.generic_params.as_ref())
       .or_else(|| rules.iter().find_map(|rule| rule.generic_params.as_ref()));
@@ -1465,6 +1471,22 @@ impl<'a> MapUnwrapExpansion<'a, '_> {
           None
         };
         self.pending.push((choice, depth, inner_unwraps));
+      }
+    }
+    if args.is_empty() && name.socket.is_none() && base.is_none() {
+      if let Some(type2) = crate::ast::tag_from_token(&lookup_ident(name.ident)) {
+        self.pending.push((
+          Some(Cow::Owned(Type1 {
+            type2,
+            operator: None,
+            #[cfg(feature = "ast-span")]
+            span: name.span,
+            #[cfg(feature = "ast-comments")]
+            comments_after_type: None,
+          })),
+          depth,
+          inner_unwraps,
+        ));
       }
     }
     Ok(())

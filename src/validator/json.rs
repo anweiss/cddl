@@ -1263,6 +1263,7 @@ impl<'a> JSONValidator<'a> {
     let mut count = 0;
     let mut cut_committed = false;
     let mut value_errors = Vec::new();
+    let deferred_start = self.deferred_map_errors.len();
     for (key, value) in entries.iter() {
       if max.is_some_and(|max| count >= max) {
         break;
@@ -1309,6 +1310,13 @@ impl<'a> JSONValidator<'a> {
       count += 1;
     }
     if count < min {
+      if let Some(reason) = self.deferred_map_errors[deferred_start..]
+        .iter()
+        .find_map(|(_, error)| map_unwrap_limit_reason(&error.reason))
+        .filter(|_| first_map_unwrap_limit(&value_errors).is_none())
+      {
+        self.add_error(reason.into());
+      }
       self.report_missing_choice_key(key_type, value_errors);
     }
     if occurrence.is_some() {
@@ -1494,7 +1502,9 @@ impl<'a> JSONValidator<'a> {
     key_alternatives: Option<&[Type1<'a>]>,
   ) -> visitor::Result<Error> {
     let max_matches = Self::repeating_member_upper_bound(entry).unwrap_or(usize::MAX);
+    let min = occurrence_bounds(entry.occur.as_ref().map(|occurrence| occurrence.occur)).0;
     let mut match_count = 0;
+    let mut incomplete = None;
 
     for (key, value) in candidates {
       if match_count >= max_matches {
@@ -1527,11 +1537,19 @@ impl<'a> JSONValidator<'a> {
         }
         self.validated_keys.get_or_insert_with(Vec::new).push(key);
         match_count += 1;
+      } else if member_key_is_cut(entry) {
+        self.validated_keys.get_or_insert_with(Vec::new).push(key);
+        self.errors.extend(jv.errors);
+        break;
       } else {
+        incomplete = incomplete.or_else(|| first_map_unwrap_limit(&jv.errors));
         self.defer_optional_value_errors(entry, Some(&key), &jv.errors);
       }
     }
 
+    if let Some(reason) = incomplete.filter(|_| match_count < min) {
+      self.add_error(reason.into());
+    }
     self.validate_repeating_member_count(entry, match_count);
     self.state.data_location = current_location;
     self.state.occurrence = None;
@@ -3134,18 +3152,25 @@ impl<'a> JSONValidator<'a> {
         // (a member key, being annotation-only in an array context, does not
         // change this)
         if let Some((ident, args)) = unwrap_operand(&ge.entry_type) {
-          if let Some(operand) = inline_unwrap_operand(ident, args) {
-            if let Some(target) = MapUnwrap::from_inline_sequence(
+          if let Some(args) = args {
+            if let Some(target) = MapUnwrap::from_sequence_entry(
               &self.state,
               ident,
-              operand,
+              args,
               &self.map_replay_budget.unwrap_work,
             )
             .map_err(|reason| Error::from_validator(self, reason.into()))?
             {
-              let Some((group, scope)) = target.enter_sequence(&mut self.state, cursor) else {
-                ctx.unwrap_limit = ctx.unwrap_limit.or(target.limit);
-                return Ok(None);
+              let (group, scope) = match target.enter_sequence(&mut self.state, cursor) {
+                Ok(Some(scope)) => scope,
+                Ok(None) => {
+                  ctx.unwrap_limit = ctx.unwrap_limit.or(target.limit);
+                  return Ok(None);
+                }
+                Err(reason) => {
+                  ctx.unwrap_limit = ctx.unwrap_limit.or(Some(reason));
+                  return Ok(None);
+                }
               };
               let result = self.seq_match_group(group, elems, cursor, ctx);
               scope.restore(&mut self.state);
@@ -3156,7 +3181,7 @@ impl<'a> JSONValidator<'a> {
               return result;
             }
           } else if let Some(rule) = unwrap_sequence_rule(self.state.cddl, ident) {
-            return self.seq_match_unwrap(ident, args, rule, elems, cursor, ctx);
+            return self.seq_match_unwrap(ident, rule, elems, cursor, ctx);
           }
         }
 
@@ -3242,7 +3267,6 @@ impl<'a> JSONValidator<'a> {
   fn seq_match_unwrap(
     &mut self,
     ident: &Identifier<'a>,
-    generic_args: Option<&GenericArgs<'a>>,
     rule: &'a Rule<'a>,
     elems: &[Value],
     cursor: usize,
@@ -3256,31 +3280,6 @@ impl<'a> JSONValidator<'a> {
     }
     ctx.active_group_refs.push(key);
 
-    // Snapshot generic state so args registered for this (possibly failing,
-    // speculative) descent don't leak into sibling alternatives or later
-    // iterations
-    let prev_eval = self.state.eval_generic_rule;
-    let prev_generic_rules = generic_args.map(|_| self.state.generic_rules.clone());
-    if let Some(ga) = generic_args {
-      let resolved_args = self.resolve_generic_arguments(ga)?;
-      if let Some(gr) = self
-        .state
-        .generic_rules
-        .iter_mut()
-        .find(|gr| gr.name == ident.ident)
-      {
-        gr.args.extend(resolved_args);
-      } else if let Some(params) = generic_params_from_rule(rule) {
-        self.state.generic_rules.push(GenericRule {
-          name: ident.ident,
-          params,
-          args: resolved_args,
-        });
-      }
-
-      self.state.eval_generic_rule = Some(ident.ident);
-    }
-
     let mut result = None;
     if let Rule::Type { rule: trule, .. } = rule {
       for tc in trule.value.type_choices.iter() {
@@ -3293,10 +3292,6 @@ impl<'a> JSONValidator<'a> {
       }
     }
 
-    self.state.eval_generic_rule = prev_eval;
-    if let Some(prev) = prev_generic_rules {
-      self.state.generic_rules = prev;
-    }
     ctx.active_group_refs.pop();
 
     Ok(result)
@@ -3460,6 +3455,18 @@ impl<'a> Visitor<'a, '_, Error> for JSONValidator<'a> {
     }
 
     self.visit_group_entry(&gr.entry)
+  }
+
+  fn visit_type1(&mut self, t: &Type1<'a>) -> visitor::Result<Error> {
+    let control = self.state.ctrl;
+    match walk_type1(self, t) {
+      Err(Error::MapUnwrapLimit { reason, .. }) => {
+        self.state.ctrl = control;
+        self.add_error(reason.into());
+        Ok(())
+      }
+      result => result,
+    }
   }
 
   fn visit_type(&mut self, t: &Type<'a>) -> visitor::Result<Error> {
