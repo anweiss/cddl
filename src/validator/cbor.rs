@@ -1155,6 +1155,7 @@ impl<'a> CBORValidator<'a> {
     let mut probe = self.new_with_recursion_state(self.cbor.clone());
     probe.state = self.state.clone();
     probe.visit_type2(operand)?;
+    self.state = probe.state;
     self.errors.extend(probe.errors);
     Ok(())
   }

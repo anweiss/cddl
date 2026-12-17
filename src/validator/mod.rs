@@ -1441,13 +1441,10 @@ impl<'a> MapUnwrapExpansion<'a, '_> {
       .and_then(|rule| rule.generic_params.as_ref())
       .or_else(|| rules.iter().find_map(|rule| rule.generic_params.as_ref()));
     for ty in rules.iter().rev() {
-      let params = ty.generic_params.as_ref().or_else(|| {
-        if ty.is_type_choice_alternate {
-          inherited
-        } else {
-          None
-        }
-      });
+      let params = ty
+        .generic_params
+        .as_ref()
+        .or(inherited.filter(|_| ty.is_type_choice_alternate));
       if params.map_or(0, |params| params.params.len()) != args.len() {
         return Err("incorrect number of map unwrap generic arguments");
       }
