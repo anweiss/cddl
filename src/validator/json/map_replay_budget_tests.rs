@@ -115,6 +115,44 @@ fn repeated_unwrapped_rows_share_the_map_traversal_allowance() {
 
 #[cfg_attr(target_arch = "wasm32", wasm_bindgen_test::wasm_bindgen_test)]
 #[cfg_attr(not(target_arch = "wasm32"), test)]
+fn repeated_inline_unwraps_share_the_map_traversal_allowance() {
+  for (occurrence, required) in [("2*2", true), ("*", false)] {
+    let schema = format!("root = {{ {occurrence} (~row,) }}\nrow = {{ tstr => int, tstr => int }}");
+    let cddl = cddl_from_pest_str(&schema).unwrap();
+    let Rule::Type { rule, .. } = &cddl.rules[0] else {
+      panic!("root type");
+    };
+    let Type2::Map { group, .. } = &rule.value.type_choices[0].type1.type2 else {
+      panic!("root map");
+    };
+    let mut validator = limited_validator(
+      &cddl,
+      serde_json::json!({"a": 1, "b": 2, "c": 3, "d": 4}),
+      0,
+    );
+    let mut search = MapChoiceSearch::default();
+    search.unwrap_diagnostics.remaining = 5;
+    let search = Arc::new(Mutex::new(search));
+    validator.map_choice_search = Some(search.clone());
+    validator
+      .visit_group_choice(&group.group_choices[0])
+      .unwrap();
+    let blocking = first_map_unwrap_limit(&validator.errors);
+    let partial = search.lock().unwrap().unwrap_diagnostics.partial;
+    assert_eq!(
+      (blocking, partial),
+      if required {
+        (Some(MAP_GROUP_TRAVERSAL_ERROR), None)
+      } else {
+        (None, Some(MAP_GROUP_TRAVERSAL_ERROR))
+      },
+      "{schema}"
+    );
+  }
+}
+
+#[cfg_attr(target_arch = "wasm32", wasm_bindgen_test::wasm_bindgen_test)]
+#[cfg_attr(not(target_arch = "wasm32"), test)]
 fn map_unwrap_budget_survives_uncovered_pairs() {
   for (controller, incomplete) in [
     ("? (a: item<wrapped>), b: bool", true),

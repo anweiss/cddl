@@ -157,7 +157,8 @@ attempts and batched member passes by the number of pairs before copying or
 scanning the map. Reassignment during a repeated group also charges for
 the claim graph. Ordinary CBOR maps without unwrap choices are metered too.
 JSON batches eligible unwrapped members in the same way and meters their
-key scans and repeated fallback checkpoints. Rollback does not refund that work.
+key scans and repeated fallback checkpoints, including repetitions of groups
+that can reach a same-map unwrap. Rollback does not refund that work.
 An optional attempt cut short by an unwrap limit can be omitted if the
 remaining members cover the map. If no alternative can establish a result, `MapUnwrapLimit`
 reports the incomplete search separately from a schema mismatch. A limited

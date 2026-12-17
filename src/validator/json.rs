@@ -5223,18 +5223,26 @@ impl<'a> Visitor<'a, '_, Error> for JSONValidator<'a> {
     g: &Group<'a>,
   ) -> visitor::Result<Error> {
     let (min, max) = occurrence_bounds(occur.map(|o| o.occur));
-    if !matches!(self.json.as_ref(), Value::Object(_))
-      || !uses_map_group_repetition(&self.state, g, min, max)
-    {
+    if !self.json.is_object() {
+      return walk_inline_group_entry(self, occur, g);
+    }
+    let meter_traversal = !matches!(max, Some(0 | 1))
+      && MapUnwrapReachability::in_choices(&self.state, &g.group_choices);
+    if min != 0 && !meter_traversal {
       return walk_inline_group_entry(self, occur, g);
     }
     if min == 0 && self.skip_proven_optional_choices(g, None, max != Some(0))? {
       return Ok(());
     }
     if let (Some(member), Some(occurrence)) = (self.batchable_map_member(g, None, self, 0), occur) {
+      if meter_traversal && !self.charge_map_group_pass(min != 0) {
+        return Ok(());
+      }
       return self.visit_batched_map_member(member, occurrence);
     }
-    self.visit_map_group_repetitions(min, max, false, |validator| validator.visit_group(g))
+    self.visit_map_group_repetitions(min, max, meter_traversal, |validator| {
+      validator.visit_group(g)
+    })
   }
 
   fn visit_memberkey(&mut self, mk: &MemberKey<'a>) -> visitor::Result<Error> {

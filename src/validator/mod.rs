@@ -1009,7 +1009,7 @@ fn unwrap_sequence_rule<'a>(cddl: &'a CDDL<'a>, ident: &Identifier<'a>) -> Optio
     .then_some(resolved)
 }
 
-#[cfg(any(feature = "json", feature = "cbor"))]
+#[cfg(feature = "cbor")]
 fn uses_map_group_repetition(
   state: &ValidationState<'_>,
   group: &Group<'_>,
