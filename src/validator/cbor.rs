@@ -742,13 +742,14 @@ impl<'a> CBORValidator<'a> {
       .ok()
       .map(|count| *count);
     probe.visit_type2(target)?;
-    let cacheable_match = recursion_count.is_some_and(|count| {
-      count != usize::MAX
-        && self
-          .numeric_probe_recursions
-          .lock()
-          .is_ok_and(|current| *current == count)
-    });
+    let cacheable_match = first_map_unwrap_limit(&probe.errors).is_none()
+      && recursion_count.is_some_and(|count| {
+        count != usize::MAX
+          && self
+            .numeric_probe_recursions
+            .lock()
+            .is_ok_and(|current| *current == count)
+      });
     if !probe.errors.is_empty() {
       // A cycle cut can reject a branch that succeeds from another entry path.
       if cacheable_match {
@@ -828,16 +829,19 @@ impl<'a> CBORValidator<'a> {
         .ok()
         .map(|count| *count);
       probe.visit_type2(&domain.target)?;
-      let cacheable = recursion_count.is_some_and(|count| {
-        count != usize::MAX
-          && probe
-            .numeric_probe_recursions
-            .lock()
-            .is_ok_and(|current| *current == count)
-      });
+      let cacheable = first_map_unwrap_limit(&probe.errors).is_none()
+        && recursion_count.is_some_and(|count| {
+          count != usize::MAX
+            && probe
+              .numeric_probe_recursions
+              .lock()
+              .is_ok_and(|current| *current == count)
+        });
       if !probe.errors.is_empty() {
         for error in &mut probe.errors {
-          error.reason = format!("numeric controller: {}", error.reason);
+          if map_unwrap_limit_reason(&error.reason).is_none() {
+            error.reason = format!("numeric controller: {}", error.reason);
+          }
           error.cbor_location = error
             .cbor_location
             .strip_prefix(&self.state.data_location)
@@ -1135,6 +1139,23 @@ impl<'a> CBORValidator<'a> {
     {
       self.add_error(reason.into());
     }
+    Ok(())
+  }
+
+  fn visit_intersection_operand<T: std::fmt::Debug + 'static>(
+    &mut self,
+    operand: &Type2<'a>,
+  ) -> visitor::Result<Error<T>>
+  where
+    cbor::Error<T>: From<cbor::Error<std::io::Error>>,
+  {
+    if !matches!(self.cbor, Value::Map(_)) || self.state.is_member_key {
+      return self.visit_type2(operand);
+    }
+    let mut probe = self.new_with_recursion_state(self.cbor.clone());
+    probe.state = self.state.clone();
+    probe.visit_type2(operand)?;
+    self.errors.extend(probe.errors);
     Ok(())
   }
 
@@ -2195,7 +2216,9 @@ impl<'a> CBORValidator<'a> {
         probe.numeric_context.enter_negative(&self.state);
       }
       let matches = probe.probe_numeric_target::<T>(controller)?;
-      if matches == (ctrl == ControlOperator::NE) {
+      if let Some(reason) = first_map_unwrap_limit(&probe.errors) {
+        self.add_error(reason.into());
+      } else if matches == (ctrl == ControlOperator::NE) {
         self.add_error(format!(
           "expected {} {}, got {:?}",
           ctrl, controller, self.cbor
@@ -2315,6 +2338,12 @@ impl<'a> CBORValidator<'a> {
       .ok()
       .map(|count| *count);
     self.visit_type1(alternative)?;
+    if let Some(reason) = first_map_unwrap_limit(&self.errors) {
+      return Err(Error::MapUnwrapLimit {
+        reason,
+        errors: std::mem::take(&mut self.errors),
+      });
+    }
     let matches = self.errors.is_empty();
     if before.is_some_and(|count| {
       count != usize::MAX
@@ -4434,9 +4463,9 @@ where
       ControlOperator::AND => {
         self.state.ctrl = Some(ctrl);
         if !numeric_target_validated {
-          self.visit_type2(target)?;
+          self.visit_intersection_operand(target)?;
         }
-        self.visit_type2(controller)?;
+        self.visit_intersection_operand(controller)?;
         self.state.ctrl = None;
         Ok(())
       }
@@ -4444,10 +4473,10 @@ where
         self.state.ctrl = Some(ctrl);
         let error_count = self.errors.len();
         if !numeric_target_validated {
-          self.visit_type2(target)?;
+          self.visit_intersection_operand(target)?;
         }
         let no_errors = self.errors.len() == error_count;
-        self.visit_type2(controller)?;
+        self.visit_intersection_operand(controller)?;
         if no_errors
           && self.errors.len() > error_count
           && first_map_unwrap_limit(&self.errors[error_count..]).is_none()
@@ -8112,6 +8141,30 @@ mod tests {
     assert!(validator
       .probe_numeric_target::<std::io::Error>(&target)
       .unwrap());
+  }
+
+  #[test]
+  fn numeric_inequality_requires_a_complete_value_unwrap() {
+    let cddl = crate::cddl_from_str(
+      "root = uint .ne item<wrapped>\nitem<T> = ~T\nwrapped = #6.100(uint)",
+      true,
+    )
+    .unwrap();
+    let Rule::Type { rule, .. } = &cddl.rules[0] else {
+      panic!("root type");
+    };
+    let mut validator = CBORValidator::new(
+      &cddl,
+      Value::Integer(1.into()),
+      #[cfg(feature = "additional-controls")]
+      None,
+    );
+    Arc::get_mut(&mut validator.map_unwrap_budget).unwrap().work = MapUnwrapWork::new(0);
+    Visitor::<Error<std::io::Error>>::visit_type(&mut validator, &rule.value).unwrap();
+    assert_eq!(
+      first_map_unwrap_limit(&validator.errors),
+      Some("map unwrap work limit exceeded")
+    );
   }
 
   #[test]

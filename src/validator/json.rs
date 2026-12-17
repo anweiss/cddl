@@ -758,7 +758,11 @@ impl<'a> JSONValidator<'a> {
     }
     probe.visit_type2(target)?;
     if !probe.errors.is_empty() {
-      self.add_error(format!("expected type {}, got {}", target, self.json));
+      if let Some(reason) = first_map_unwrap_limit(&probe.errors) {
+        self.add_error(reason.into());
+      } else {
+        self.add_error(format!("expected type {}, got {}", target, self.json));
+      }
       return Ok(());
     }
 
@@ -770,7 +774,9 @@ impl<'a> JSONValidator<'a> {
         probe.numeric_context.enter_negative(&self.state);
       }
       probe.visit_type2(controller)?;
-      if probe.errors.is_empty() == (ctrl == ControlOperator::NE) {
+      if let Some(reason) = first_map_unwrap_limit(&probe.errors) {
+        self.add_error(reason.into());
+      } else if probe.errors.is_empty() == (ctrl == ControlOperator::NE) {
         self.add_error(format!(
           "expected {} {}, got {}",
           ctrl, controller, self.json
@@ -842,6 +848,12 @@ impl<'a> JSONValidator<'a> {
           ));
         }
         probe.visit_type1(alternative)?;
+        if let Some(reason) = first_map_unwrap_limit(&probe.errors) {
+          return Err(Error::MapUnwrapLimit {
+            reason,
+            errors: probe.errors,
+          });
+        }
         Ok(probe.errors.is_empty())
       });
     match result {
@@ -2663,6 +2675,17 @@ impl<'a> JSONValidator<'a> {
     Ok(())
   }
 
+  fn visit_intersection_operand(&mut self, operand: &Type2<'a>) -> Result {
+    if !self.json.is_object() || self.state.is_member_key {
+      return self.visit_type2(operand);
+    }
+    let mut probe = self.new_with_recursion_state(self.json.clone());
+    probe.state = self.state.clone();
+    probe.visit_type2(operand)?;
+    self.errors.extend(probe.errors);
+    Ok(())
+  }
+
   /// The value of an object key no member has claimed yet. A key held by a
   /// movable claim is released when the claims can move to other pairs.
   fn unclaimed_object_value(&mut self, key: &str) -> std::result::Result<Option<Value>, Error> {
@@ -3732,16 +3755,16 @@ impl<'a> Visitor<'a, '_, Error> for JSONValidator<'a> {
       },
       ControlOperator::AND => {
         self.state.ctrl = Some(ctrl);
-        self.visit_type2(target)?;
-        self.visit_type2(controller)?;
+        self.visit_intersection_operand(target)?;
+        self.visit_intersection_operand(controller)?;
         self.state.ctrl = None;
       }
       ControlOperator::WITHIN => {
         self.state.ctrl = Some(ctrl);
         let error_count = self.errors.len();
-        self.visit_type2(target)?;
+        self.visit_intersection_operand(target)?;
         let no_errors = self.errors.len() == error_count;
-        self.visit_type2(controller)?;
+        self.visit_intersection_operand(controller)?;
         if no_errors
           && self.errors.len() > error_count
           && first_map_unwrap_limit(&self.errors[error_count..]).is_none()

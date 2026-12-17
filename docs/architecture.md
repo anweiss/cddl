@@ -138,7 +138,9 @@ while resetting ordinary recursion/negative scopes at a distinct payload locatio
 Unwrap depth counts active unwrapping at the current map location. A map also
 limits unwrap visits across all attempts at that location; rolling back an
 optional group or replaying a choice does not refund those visits. Each
-uncached expansion uses the shared validation allowance. Borrowed groups stay
+uncached expansion and its alias hops use the shared validation allowance.
+Rule definitions are indexed once per validation. An incremental type choice
+without a parameter list inherits its base rule's list. Borrowed groups stay
 cached for the validation so reusing them across a large collection does not
 consume more expansion work. Owned expansions use a bounded cache; resolving
 an evicted operand still costs work. CBOR generic and alternate-only group
@@ -161,6 +163,8 @@ reports the incomplete search separately from a schema mismatch. A limited
 controller search cannot prove `.ne`, including through `.within`. A skipped
 array arm cannot be bypassed by a lower-priority arm; a retained prefix
 establishes a match only when the complete array validates.
+Map-valued `.and` and `.within` operands validate the same value with separate
+claim ledgers. An incomplete numeric probe is not cached as a mismatch.
 
 Map key type choices match each key independently: `{ * (int / tstr) => any }`
 accepts mixed integer and text keys in CBOR. Named choices and constraints on

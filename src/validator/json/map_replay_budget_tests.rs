@@ -54,6 +54,26 @@ fn value_unwrap_budget_does_not_skip_a_later_choice() {
 
 #[cfg_attr(target_arch = "wasm32", wasm_bindgen_test::wasm_bindgen_test)]
 #[cfg_attr(not(target_arch = "wasm32"), test)]
+fn numeric_inequality_requires_a_complete_value_unwrap() {
+  let cddl =
+    cddl_from_pest_str("root = uint .ne item<wrapped>\nitem<T> = ~T\nwrapped = #6.100(uint)")
+      .unwrap();
+  let Rule::Type { rule, .. } = &cddl.rules[0] else {
+    panic!("root type");
+  };
+  let mut validator = limited_validator(&cddl, serde_json::json!(1), 0);
+  Arc::get_mut(&mut validator.map_replay_budget)
+    .unwrap()
+    .unwrap_work = MapUnwrapWork::new(0);
+  validator.visit_type(&rule.value).unwrap();
+  assert_eq!(
+    first_map_unwrap_limit(&validator.errors),
+    Some("map unwrap work limit exceeded")
+  );
+}
+
+#[cfg_attr(target_arch = "wasm32", wasm_bindgen_test::wasm_bindgen_test)]
+#[cfg_attr(not(target_arch = "wasm32"), test)]
 fn map_unwrap_budget_survives_uncovered_pairs() {
   for (controller, incomplete) in [
     ("? (a: item<wrapped>), b: bool", true),

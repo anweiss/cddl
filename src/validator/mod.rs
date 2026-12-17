@@ -778,9 +778,13 @@ struct MapUnwrapWork<'a> {
 #[cfg(any(feature = "json", feature = "cbor"))]
 struct MapUnwrapCache<'a> {
   remaining: usize,
+  definitions: Option<MapUnwrapDefinitions<'a>>,
   borrowed: HashMap<(MapUnwrapMode, String), Arc<MapUnwrap<'a>>>,
   entries: VecDeque<(MapUnwrapMode, Arc<MapUnwrap<'a>>)>,
 }
+
+#[cfg(any(feature = "json", feature = "cbor"))]
+type MapUnwrapDefinitions<'a> = HashMap<String, Vec<&'a TypeRule<'a>>>;
 
 #[cfg(any(feature = "json", feature = "cbor"))]
 impl Default for MapUnwrapWork<'_> {
@@ -795,6 +799,7 @@ impl<'a> MapUnwrapWork<'a> {
     Self {
       cache: Mutex::new(MapUnwrapCache {
         remaining,
+        definitions: None,
         borrowed: HashMap::new(),
         entries: VecDeque::new(),
       }),
@@ -830,7 +835,31 @@ impl<'a> MapUnwrapWork<'a> {
       .remaining
       .checked_sub(1 + key.1.len() / 256)
       .ok_or("map unwrap work limit exceeded")?;
-    let target = Arc::new(MapUnwrap::resolve(cddl, name, args, key.1.clone(), mode)?);
+    let MapUnwrapCache {
+      definitions,
+      remaining,
+      ..
+    } = &mut *cache;
+    let definitions = definitions.get_or_insert_with(|| {
+      let mut definitions = MapUnwrapDefinitions::new();
+      for rule in &cddl.rules {
+        if let Rule::Type { rule, .. } = rule {
+          definitions
+            .entry(qualified_ident_key(&rule.name))
+            .or_default()
+            .push(rule);
+        }
+      }
+      definitions
+    });
+    let target = Arc::new(MapUnwrap::resolve(
+      definitions,
+      remaining,
+      name,
+      args,
+      key.1.clone(),
+      mode,
+    )?);
     // The work allowance bounds identities, but only owned expansions retain ASTs.
     if matches!(target.group, Some(Cow::Borrowed(_))) && target.value.is_none() {
       cache.borrowed.insert(key, Arc::clone(&target));
@@ -1123,11 +1152,13 @@ struct MapUnwrap<'a> {
 }
 
 #[cfg(any(feature = "json", feature = "cbor"))]
-struct MapUnwrapExpansion<'a> {
+struct MapUnwrapExpansion<'a, 'w> {
   pending: Vec<(Option<Cow<'a, Type1<'a>>>, usize, usize)>,
   visited: HashMap<(String, usize), usize>,
   remaining: usize,
   limited: Option<&'static str>,
+  definitions: &'w MapUnwrapDefinitions<'a>,
+  work: &'w mut usize,
 }
 
 #[cfg(any(feature = "json", feature = "cbor"))]
@@ -1214,7 +1245,8 @@ impl<'a> MapUnwrap<'a> {
   }
 
   fn resolve(
-    cddl: &'a CDDL<'a>,
+    definitions: &MapUnwrapDefinitions<'a>,
+    work: &mut usize,
     name: &Identifier<'a>,
     args: &[Type1<'a>],
     identity: String,
@@ -1225,10 +1257,12 @@ impl<'a> MapUnwrap<'a> {
       visited: HashMap::new(),
       remaining: MAX_GENERIC_KEY_EXPANSION_SIZE,
       limited: None,
+      definitions,
+      work,
     };
     let mut groups = Vec::new();
     let mut values = Vec::new();
-    expansion.push_definition(cddl, name, args, 0, 0)?;
+    expansion.push_definition(name, args, 0, 0)?;
     while let Some((choice, depth, inner_unwraps)) = expansion.pending.pop() {
       // A later sequence arm cannot outrank one we could not resolve.
       if mode == MapUnwrapMode::Sequence && expansion.limited.is_some() {
@@ -1269,7 +1303,7 @@ impl<'a> MapUnwrap<'a> {
             .map(|arg| normalize_generic_argument((*arg.arg).clone()))
             .collect::<Vec<_>>();
           let extra = usize::from(matches!(choice.type2, Type2::Unwrap { .. }));
-          expansion.push_definition(cddl, ident, &args, depth + 1, inner_unwraps + extra)?;
+          expansion.push_definition(ident, &args, depth + 1, inner_unwraps + extra)?;
         }
         Type2::TaggedData { t, .. } if inner_unwraps > 0 => {
           expansion.pending.extend(
@@ -1335,10 +1369,9 @@ impl<'a> MapUnwrap<'a> {
 }
 
 #[cfg(any(feature = "json", feature = "cbor"))]
-impl<'a> MapUnwrapExpansion<'a> {
+impl<'a> MapUnwrapExpansion<'a, '_> {
   fn push_definition(
     &mut self,
-    cddl: &'a CDDL<'a>,
     name: &Identifier<'a>,
     args: &[Type1<'a>],
     depth: usize,
@@ -1348,10 +1381,8 @@ impl<'a> MapUnwrapExpansion<'a> {
       self.limited = Some("map unwrap generic alias depth limit exceeded");
       return Ok(());
     }
-    let key = (
-      generic_instantiation_key(&qualified_ident_key(name), args),
-      inner_unwraps,
-    );
+    let name_key = qualified_ident_key(name);
+    let key = (generic_instantiation_key(&name_key, args), inner_unwraps);
     if self
       .visited
       .get(&key)
@@ -1364,6 +1395,13 @@ impl<'a> MapUnwrapExpansion<'a> {
       self.limited = Some("map unwrap alias expansion limit exceeded");
       return Ok(());
     };
+    if depth != 0 {
+      let Some(work) = self.work.checked_sub(1 + key.0.len() / 256) else {
+        self.limited = Some("map unwrap work limit exceeded");
+        return Ok(());
+      };
+      *self.work = work;
+    }
     self.remaining = remaining;
     self.visited.insert(key, depth);
     if name.ident == INLINE_UNWRAP {
@@ -1375,7 +1413,15 @@ impl<'a> MapUnwrapExpansion<'a> {
       );
       return Ok(());
     }
-    if args.is_empty() && name.socket.is_none() && rule_from_ident(cddl, name).is_none() {
+    let rules = self
+      .definitions
+      .get(&name_key)
+      .map_or(&[][..], Vec::as_slice);
+    let base = rules
+      .iter()
+      .copied()
+      .find(|rule| !rule.is_type_choice_alternate);
+    if args.is_empty() && name.socket.is_none() && base.is_none() {
       if let Some(type2) = crate::ast::tag_from_token(&lookup_ident(name.ident)) {
         self.pending.push((
           Some(Cow::Owned(Type1 {
@@ -1391,19 +1437,23 @@ impl<'a> MapUnwrapExpansion<'a> {
         ));
       }
     }
-    for rule in cddl.rules.iter().rev() {
-      let Rule::Type { rule: ty, .. } = rule else {
-        continue;
-      };
-      if &ty.name != name {
-        continue;
-      }
-      let params = generic_params_from_rule(rule).unwrap_or_default();
-      if params.len() != args.len() {
+    let inherited = base
+      .and_then(|rule| rule.generic_params.as_ref())
+      .or_else(|| rules.iter().find_map(|rule| rule.generic_params.as_ref()));
+    for ty in rules.iter().rev() {
+      let params = ty.generic_params.as_ref().or_else(|| {
+        if ty.is_type_choice_alternate {
+          inherited
+        } else {
+          None
+        }
+      });
+      if params.map_or(0, |params| params.params.len()) != args.len() {
         return Err("incorrect number of map unwrap generic arguments");
       }
       let bindings = params
         .into_iter()
+        .flat_map(|params| params.params.iter().map(|param| param.param.ident))
         .zip(args.iter().cloned())
         .collect::<HashMap<_, _>>();
       for choice in ty.value.type_choices.iter().rev() {
@@ -4002,6 +4052,22 @@ mod tests {
           .is_some());
       }
     }
+  }
+
+  #[cfg(any(feature = "json", feature = "cbor"))]
+  #[test]
+  fn unwrap_allowance_charges_aliases_across_operands() {
+    let cddl = cddl_from_str("first = last\nsecond = last\nlast = { x: int }", true).unwrap();
+    let work = MapUnwrapWork::new(3);
+    let first = work
+      .resolve(&cddl, &Identifier::from("first"), &[], MapUnwrapMode::Map)
+      .unwrap();
+    assert!(first.group.is_some());
+    let second = work
+      .resolve(&cddl, &Identifier::from("second"), &[], MapUnwrapMode::Map)
+      .unwrap();
+    assert!(second.group.is_none());
+    assert_eq!(second.limit, Some("map unwrap work limit exceeded"));
   }
 
   fn numeric_test_state<'a>(cddl: &'a CDDL<'a>) -> ValidationState<'a> {

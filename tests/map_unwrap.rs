@@ -369,6 +369,24 @@ fn within_preserves_incomplete_map_search_for_inequality() {
 }
 
 #[test]
+fn map_intersection_operands_have_independent_claims() {
+  for control in [".within", ".and"] {
+    let membership = format!("({{ a: int }} {control} {{ a: int }})");
+    check(&format!("r = {membership}"), r#"{"a":1}"#, true);
+    check(
+      &format!("r = {{ a: int }} .ne {membership}"),
+      r#"{"a":1}"#,
+      false,
+    );
+    check(
+      &format!("r = {{ a: int }} .ne ({{ a: int }} {control} {{ a: 2 }})"),
+      r#"{"a":1}"#,
+      true,
+    );
+  }
+}
+
+#[test]
 fn controlled_container_unwraps_are_inconclusive_in_all_positions() {
   for (schema, data) in [
     (
@@ -779,6 +797,14 @@ fn unwrap_resolves_generic_aliases_in_their_defining_scope() {
     check(schema, r#"{"b":1}"#, true);
     check(schema, r#"{"b":"x"}"#, false);
   }
+}
+
+#[test]
+fn generic_map_unwrap_extensions_inherit_base_parameters() {
+  let schema = "r = { ~m<int> }\nm<T> = { a: T }\nm /= { b: T }";
+  check(schema, r#"{"a":1}"#, true);
+  check(schema, r#"{"b":2}"#, true);
+  check(schema, r#"{"b":"text"}"#, false);
 }
 
 #[test]
