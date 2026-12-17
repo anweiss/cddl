@@ -1104,7 +1104,7 @@ impl<'a> JSONValidator<'a> {
         if let Some((min, max)) = repeated_named_unwrap_bounds(&self.state, entry) {
           let mut once = ge.clone();
           once.occur = None;
-          return self.visit_map_group_repetitions(min, max, |validator| {
+          return self.visit_map_group_repetitions(min, max, true, |validator| {
             validator.visit_type_groupname_entry(&once)
           });
         }
@@ -1851,10 +1851,6 @@ impl<'a> JSONValidator<'a> {
     occurrence: &Occurrence<'a>,
   ) -> Result {
     let prior_occurrence = self.state.occurrence;
-    let required = occurrence_bounds(Some(occurrence.occur)).0 != 0;
-    if !self.charge_map_group_pass(required) {
-      return Ok(());
-    }
     let Value::Object(object) = self.json.as_ref() else {
       return Ok(());
     };
@@ -1931,9 +1927,13 @@ impl<'a> JSONValidator<'a> {
       occurrence.filter(|_| max.is_none()),
       self.batchable_map_member(group, None, self, 0),
     ) {
-      self.visit_batched_map_member(member, occurrence)
+      if self.charge_map_group_pass(min != 0) {
+        self.visit_batched_map_member(member, occurrence)
+      } else {
+        Ok(())
+      }
     } else {
-      self.visit_map_group_repetitions(min, max, |v| v.visit_group(group))
+      self.visit_map_group_repetitions(min, max, true, |v| v.visit_group(group))
     };
     scope.restore(&mut self.state);
     result
@@ -2004,28 +2004,29 @@ impl<'a> JSONValidator<'a> {
   where
     F: FnMut(&mut Self) -> Result,
   {
-    self.visit_map_group_repetitions(0, max, visit)
+    self.visit_map_group_repetitions(0, max, false, visit)
   }
 
   fn visit_map_group_repetitions<F>(
     &mut self,
     min: usize,
     max: Option<usize>,
+    meter_traversal: bool,
     mut visit: F,
   ) -> Result
   where
     F: FnMut(&mut Self) -> Result,
   {
     let prior_occurrence = self.state.occurrence;
-    let repeating = !matches!(max, Some(0 | 1));
-    if repeating && !self.charge_map_group_pass(min != 0) {
+    let meter_repetition = meter_traversal && !matches!(max, Some(0 | 1));
+    if meter_repetition && !self.charge_map_group_pass(min != 0) {
       return Ok(());
     }
     // The occurrence repeats complete groups, not each member inside the group.
     let group_checkpoint = self.map_checkpoint();
     let mut count = 0;
     while max.is_none_or(|max| count < max) {
-      if repeating && count != 0 && !self.charge_map_group_pass(count < min) {
+      if meter_repetition && count != 0 && !self.charge_map_group_pass(count < min) {
         self.state.occurrence = prior_occurrence;
         return Ok(());
       }
@@ -5233,7 +5234,7 @@ impl<'a> Visitor<'a, '_, Error> for JSONValidator<'a> {
     if let (Some(member), Some(occurrence)) = (self.batchable_map_member(g, None, self, 0), occur) {
       return self.visit_batched_map_member(member, occurrence);
     }
-    self.visit_map_group_repetitions(min, max, |validator| validator.visit_group(g))
+    self.visit_map_group_repetitions(min, max, false, |validator| validator.visit_group(g))
   }
 
   fn visit_memberkey(&mut self, mk: &MemberKey<'a>) -> visitor::Result<Error> {
