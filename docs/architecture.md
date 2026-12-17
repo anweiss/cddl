@@ -124,15 +124,56 @@ resolve their alternatives with the same scope, constraint, cache, and work
 rules as numeric type controllers. Expansion preflight counts bound bare group
 entries before cloning their replacements.
 Alternate-only groups obtain their generic parameters from the available
-definitions. Same-value generic unwraps use guarded instantiation and preserve
-active markers/work. Actual tagged-payload children inherit numeric work while
-resetting ordinary recursion/negative scopes at a distinct payload location.
+definitions. An unkeyed map unwrap contributes its group's entries to the
+enclosing map; that map accounts for both ordinary and unwrapped members.
+An outer control on a container operand (as opposed to a control on a member
+inside it) cannot currently be projected onto an unwrapped group or type.
+If no other arm matches, validation reports that incomplete search; it
+does not treat the unsupported control as evidence for `.ne`.
+Same-value generic unwraps use guarded instantiation and preserve
+active markers/work. A bound operand goes through the unwrap resolver even
+when it is a single named type, so tag unwrapping validates the payload rather
+than the enclosing tag. Actual tagged-payload children inherit numeric work
+while resetting ordinary recursion/negative scopes at a distinct payload location.
+Unwrap depth counts active unwrapping at the current map location. A map also
+limits unwrap visits across all attempts at that location; rolling back an
+optional group or replaying a choice does not refund those visits. Each
+uncached expansion and its alias hops use the shared validation allowance.
+Rule definitions are indexed once per validation. An incremental type choice
+without a parameter list inherits its base rule's list. Borrowed groups stay
+cached for the validation so reusing them across a large collection does not
+consume more expansion work. Owned expansions use a bounded cache; resolving
+an evicted operand still costs work. CBOR generic and alternate-only group
+calls share the named rule depth limit and recognize claimed-pair progress.
+Generic calls distinguish resolved arguments.
+Unbounded single-member non-cut groups with a primitive key matcher or a
+named key choice validate repetitions in one member pass. Bounded repetitions
+and other key matchers keep transactional claims so later members can
+reassign pairs. An unbounded inline or unwrapped row with disjoint primitive
+key domains can also validate in one pass when the rows alone cover the map.
+Other multi-member repetitions keep bounded transactional search.
+CBOR tracks physical pair ownership in an index and charges repeated group
+attempts and batched member passes by the number of pairs before copying or
+scanning the map. Reassignment during a repeated group also charges for
+the claim graph. Ordinary CBOR maps without unwrap choices are metered too.
+JSON batches eligible unwrapped members in the same way and meters their
+key scans and repeated fallback checkpoints, including repetitions of groups
+that can reach a same-map unwrap. Rollback does not refund that work.
+An optional attempt cut short by an unwrap limit can be omitted if the
+remaining members cover the map. If no alternative can establish a result, `MapUnwrapLimit`
+reports the incomplete search separately from a schema mismatch. A limited
+controller search cannot prove `.ne`, including through `.within`. A skipped
+array arm cannot be bypassed by a lower-priority arm; a retained prefix
+establishes a match only when the complete array validates.
+Map-valued `.and` and `.within` operands validate the same value with separate
+claim ledgers. An incomplete numeric probe is not cached as a mismatch.
 
 Map key type choices match each key independently: `{ * (int / tstr) => any }`
 accepts mixed integer and text keys in CBOR. Named choices and constraints on
 their alternatives are also checked. Such a member claims a key/value pair only
 when the value also matches, so a failing pair stays available to later
-members; with a cut (`^`), a matching key whose value fails rejects the map.
+members. With a cut (`^`), a matching key whose value fails rejects that group
+alternative; a later member of the same alternative cannot claim the pair.
 Occurrence bounds count matching pairs across all alternatives, not separately
 for each alternative. A key named by a rule, including an alias chain or a
 generic instantiation (`* k => any` with `k = int`), matches the same keys as
@@ -343,6 +384,13 @@ successful arms retain their validation state. Diagnostic deduplication uses a
 local hash set of complete errors, preserving insertion order and distinct
 locations without retaining bookkeeping across error resets. Named groups with
 no `//=` contributions skip alternative checkpoints entirely.
+
+CBOR named-rule visits on a map track the data location and number of claimed
+pairs. Generic group children inherit these markers and the claim ledger, so
+they may revisit a name after consuming another pair. A same-position revisit
+without progress is still a cycle. The limit of 64 active named-rule visits at
+one map location bounds productive recursion separately from map replay.
+Exhausting it returns `cbor::Error::RecursionLimit`, not an instance mismatch.
 
 CBOR feature gates run before primitive-domain prefilters. Disabled features,
 including an unspecified feature set, skip their target as before; enabled

@@ -258,7 +258,10 @@ function normaliseValidationFailure(err, kind) {
 
   const detail = (err instanceof Error ? err.message : String(err)).trimEnd();
 
-  if (kind === 'json' && detail.startsWith('JSON validation incomplete:')) {
+  if (
+    (kind === 'json' && detail.startsWith('JSON validation incomplete:')) ||
+    (kind === 'cbor' && detail.startsWith('CBOR validation incomplete:'))
+  ) {
     return failure('Validation incomplete', detail, [detail], kind);
   }
 

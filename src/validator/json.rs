@@ -24,6 +24,12 @@ use serde_json::Value;
 
 mod map_proofs;
 
+fn first_map_unwrap_limit(errors: &[ValidationError]) -> Option<&'static str> {
+  errors
+    .iter()
+    .find_map(|error| map_unwrap_limit_reason(&error.reason))
+}
+
 /// Finds an augmenting path in the claim-to-pair compatibility graph; the
 /// DFS form of Kuhn's maximum bipartite matching.
 fn augment_choice_assignment(
@@ -112,17 +118,26 @@ pub enum Error {
     /// Maximum simultaneously active named-rule calls during map validation.
     limit: usize,
   },
+  /// No complete match was found before an unwrap limit was reached.
+  MapUnwrapLimit {
+    /// Limit that prevented completion.
+    reason: &'static str,
+    /// Diagnostics from attempted matches.
+    errors: Vec<ValidationError>,
+  },
 }
 
 impl fmt::Display for Error {
   fn fmt(&self, f: &mut fmt::Formatter) -> fmt::Result {
     match self {
-      Error::Validation(errors) => {
-        let mut error_str = String::new();
-        for e in errors.iter() {
-          let _ = writeln!(error_str, "{}", e);
+      Error::Validation(errors) | Error::MapUnwrapLimit { errors, .. } => {
+        if let Error::MapUnwrapLimit { reason, .. } = self {
+          writeln!(f, "JSON validation incomplete: {reason}")?;
         }
-        write!(f, "{}", error_str)
+        for error in errors {
+          writeln!(f, "{error}")?;
+        }
+        Ok(())
       }
       Error::JSONParsing(error) => write!(f, "error parsing JSON: {}", error),
       Error::CDDLParsing(error) => write!(f, "error parsing CDDL: {}", error),
@@ -414,10 +429,10 @@ struct MapChoiceSearch {
   decisions_suppressed: bool,
   // Like widths, decision provenance survives optional rollback.
   has_unsuppressed_decision: bool,
+  unwrap_diagnostics: MapUnwrapDiagnostics,
 }
 
 const MAX_ADDITIONAL_MAP_REPLAYS: usize = 4096;
-const MAX_ACTIVE_MAP_RULE_CALLS: usize = 64;
 
 struct MapRuleDepth {
   limit: usize,
@@ -451,18 +466,20 @@ impl MapRuleDepth {
   }
 }
 
-struct MapReplayBudget {
+struct MapReplayBudget<'a> {
   limit: usize,
   remaining: AtomicUsize,
+  unwrap_work: MapUnwrapWork<'a>,
   #[cfg(test)]
   generic_input_copies: AtomicUsize,
 }
 
-impl MapReplayBudget {
+impl MapReplayBudget<'_> {
   fn new(limit: usize) -> Self {
     Self {
       limit,
       remaining: AtomicUsize::new(limit),
+      unwrap_work: MapUnwrapWork::default(),
       #[cfg(test)]
       generic_input_copies: AtomicUsize::new(0),
     }
@@ -529,8 +546,8 @@ pub struct JSONValidator<'a> {
   // Complete pairs claimed by single-occurrence members, retried as a
   // one-to-one assignment when a later member finds no pair
   member_claims: Vec<MemberClaim<'a>>,
-  // Value mismatches from optional members remain inactive unless their
-  // exact object pair is still unclaimed at the final coverage check.
+  // Optional value mismatches and incomplete probes only matter when
+  // their object pair is still unclaimed at the final coverage check.
   deferred_map_errors: Vec<(String, ValidationError)>,
   // Key of the pair relayed through object_value, retained so the member
   // can record a movable claim once the value validates
@@ -543,7 +560,7 @@ pub struct JSONValidator<'a> {
   // preserves the native validator's Send/Sync traits.
   map_choice_search: Option<Arc<Mutex<MapChoiceSearch>>>,
   // Shared by child validators, deliberately excluded from speculative checkpoints.
-  map_replay_budget: Arc<MapReplayBudget>,
+  map_replay_budget: Arc<MapReplayBudget<'a>>,
   map_rule_depth: Arc<MapRuleDepth>,
 }
 
@@ -611,7 +628,7 @@ impl<'a> JSONValidator<'a> {
       }
       NumericRecursion::InvalidConstraint => Err(Error::from_validator(
         self,
-        "recursive numeric constraint depends on its own negation".to_string(),
+        "recursive constraint depends on its own negation".to_string(),
       )),
     }
   }
@@ -741,7 +758,11 @@ impl<'a> JSONValidator<'a> {
     }
     probe.visit_type2(target)?;
     if !probe.errors.is_empty() {
-      self.add_error(format!("expected type {}, got {}", target, self.json));
+      if let Some(reason) = first_map_unwrap_limit(&probe.errors) {
+        self.add_error(reason.into());
+      } else {
+        self.add_error(format!("expected type {}, got {}", target, self.json));
+      }
       return Ok(());
     }
 
@@ -753,7 +774,9 @@ impl<'a> JSONValidator<'a> {
         probe.numeric_context.enter_negative(&self.state);
       }
       probe.visit_type2(controller)?;
-      if probe.errors.is_empty() == (ctrl == ControlOperator::NE) {
+      if let Some(reason) = first_map_unwrap_limit(&probe.errors) {
+        self.add_error(reason.into());
+      } else if probe.errors.is_empty() == (ctrl == ControlOperator::NE) {
         self.add_error(format!(
           "expected {} {}, got {}",
           ctrl, controller, self.json
@@ -825,6 +848,12 @@ impl<'a> JSONValidator<'a> {
           ));
         }
         probe.visit_type1(alternative)?;
+        if let Some(reason) = first_map_unwrap_limit(&probe.errors) {
+          return Err(Error::MapUnwrapLimit {
+            reason,
+            errors: probe.errors,
+          });
+        }
         Ok(probe.errors.is_empty())
       });
     match result {
@@ -1054,6 +1083,14 @@ impl<'a> JSONValidator<'a> {
 
   fn visit_closed_group_entry(&mut self, entry: &GroupEntry<'a>) -> visitor::Result<Error> {
     if let (GroupEntry::ValueMemberKey { ge, .. }, Value::Object(_)) = (entry, self.json.as_ref()) {
+      match MapUnwrap::from_entry(&self.state, ge, &self.map_replay_budget.unwrap_work) {
+        Ok(Some(target)) => return self.visit_map_unwrap(&target, ge.occur.as_ref()),
+        Ok(None) => {}
+        Err(reason) => {
+          self.add_error(reason.into());
+          return Ok(());
+        }
+      }
       if let Some((key_type, alternatives, is_cut)) = choice_member_key(&self.state, ge) {
         return self.visit_choice_key_entry(ge, key_type, &alternatives, is_cut);
       }
@@ -1063,6 +1100,15 @@ impl<'a> JSONValidator<'a> {
       }
     }
     if let GroupEntry::TypeGroupname { ge, .. } = entry {
+      if matches!(self.json.as_ref(), Value::Object(_)) {
+        if let Some((min, max)) = repeated_named_unwrap_bounds(&self.state, entry) {
+          let mut once = ge.clone();
+          once.occur = None;
+          return self.visit_map_group_repetitions(min, max, true, |validator| {
+            validator.visit_type_groupname_entry(&once)
+          });
+        }
+      }
       if ge.occur.is_some()
         && occurrence_bounds(ge.occur.as_ref().map(|o| o.occur)).0 == 0
         && matches!(self.json.as_ref(), Value::Object(_))
@@ -1217,6 +1263,7 @@ impl<'a> JSONValidator<'a> {
     let mut count = 0;
     let mut cut_committed = false;
     let mut value_errors = Vec::new();
+    let deferred_start = self.deferred_map_errors.len();
     for (key, value) in entries.iter() {
       if max.is_some_and(|max| count >= max) {
         break;
@@ -1225,7 +1272,7 @@ impl<'a> JSONValidator<'a> {
         .validated_keys
         .as_ref()
         .is_some_and(|keys| keys.contains(key));
-      if claimed || !self.object_key_matches_alternatives(key, alternatives)? {
+      if claimed || !self.match_unclaimed_choice_key(key, alternatives)? {
         continue;
       }
       let errors = self.object_value_errors(&entry.entry_type, key, value)?;
@@ -1247,6 +1294,7 @@ impl<'a> JSONValidator<'a> {
         }
         self.errors.extend(errors);
       } else {
+        self.defer_candidate_limits(key, &errors);
         value_errors = errors;
       }
     }
@@ -1262,6 +1310,12 @@ impl<'a> JSONValidator<'a> {
       count += 1;
     }
     if count < min {
+      if let Some(reason) = self
+        .deferred_candidate_limit(deferred_start)
+        .filter(|_| first_map_unwrap_limit(&value_errors).is_none())
+      {
+        self.add_error(reason.into());
+      }
       self.report_missing_choice_key(key_type, value_errors);
     }
     if occurrence.is_some() {
@@ -1308,7 +1362,7 @@ impl<'a> JSONValidator<'a> {
       return Ok(false);
     };
     for key in entries.keys() {
-      if validated.contains(key) && self.object_key_matches_alternatives(key, alternatives)? {
+      if validated.contains(key) && self.probe_choice_key(key, alternatives)?.0 {
         return Ok(true);
       }
     }
@@ -1362,34 +1416,38 @@ impl<'a> JSONValidator<'a> {
 
   /// Whether a pair key satisfies a claimed member that has no choice key:
   /// its key type, bareword or literal.
-  fn member_key_accepts(
+  fn probe_member_key(
     &self,
     claim: &MemberClaim<'a>,
     key: &str,
-  ) -> std::result::Result<bool, Error> {
+  ) -> std::result::Result<(bool, Option<&'static str>), Error> {
     match &claim.entry.member_key {
       Some(MemberKey::Type1 { t1, .. }) => {
         let mut probe = self.key_probe(key, claim.context.as_ref());
         probe.visit_type1(t1)?;
-        Ok(probe.errors.is_empty())
+        Ok((
+          probe.errors.is_empty(),
+          first_map_unwrap_limit(&probe.errors),
+        ))
       }
-      Some(MemberKey::Bareword { ident, .. }) => Ok(key == ident.ident),
-      Some(MemberKey::Value { value, .. }) => {
-        Ok(matches!(value, token::Value::TEXT(t) if t.as_ref() == key))
-      }
-      _ => Ok(false),
+      Some(MemberKey::Bareword { ident, .. }) => Ok((key == ident.ident, None)),
+      Some(MemberKey::Value { value, .. }) => Ok((
+        matches!(value, token::Value::TEXT(t) if t.as_ref() == key),
+        None,
+      )),
+      _ => Ok((false, None)),
     }
   }
 
   /// Whether a complete pair satisfies a claimed member: its key matches one
   /// alternative (or the plain member key) and its value validates against
   /// the member's type, under the claim's captured generic bindings.
-  fn pair_satisfies_member(
+  fn probe_member_pair(
     &self,
     claim: &MemberClaim<'a>,
     key: &str,
     value: &Value,
-  ) -> std::result::Result<bool, Error> {
+  ) -> std::result::Result<(bool, Option<&'static str>), Error> {
     let mut state = self.state.clone();
     match &claim.context {
       Some(context) => {
@@ -1402,9 +1460,10 @@ impl<'a> JSONValidator<'a> {
       }
     }
     let state = &state;
-    let key_matches = match choice_member_key(state, &claim.entry) {
+    let (key_matches, incomplete) = match choice_member_key(state, &claim.entry) {
       Some((_, alternatives, _)) => {
         let mut matched = false;
+        let mut incomplete = None;
         for alternative in &alternatives {
           let mut probe = self.key_probe(key, claim.context.as_ref());
           probe.visit_type1(alternative)?;
@@ -1412,20 +1471,24 @@ impl<'a> JSONValidator<'a> {
             matched = true;
             break;
           }
+          incomplete = incomplete.or_else(|| first_map_unwrap_limit(&probe.errors));
         }
-        matched
+        (matched, incomplete)
       }
-      None => self.member_key_accepts(claim, key)?,
+      None => self.probe_member_key(claim, key)?,
     };
     if !key_matches {
-      return Ok(false);
+      return Ok((false, incomplete));
     }
     let mut probe = self.probe_with_context(value.clone(), claim.context.as_ref());
     // The value's own location keeps recursion guards from mistaking a
     // nested value for zero-progress recursion at the object's location.
     probe.state.data_location = format!("{}/{}", self.state.data_location, key);
     probe.visit_type(&claim.entry.entry_type)?;
-    Ok(probe.errors.is_empty())
+    Ok((
+      probe.errors.is_empty(),
+      first_map_unwrap_limit(&probe.errors),
+    ))
   }
 
   /// Validate candidate pairs, committing only those whose keys and values match.
@@ -1438,14 +1501,16 @@ impl<'a> JSONValidator<'a> {
     key_alternatives: Option<&[Type1<'a>]>,
   ) -> visitor::Result<Error> {
     let max_matches = Self::repeating_member_upper_bound(entry).unwrap_or(usize::MAX);
+    let min = occurrence_bounds(entry.occur.as_ref().map(|occurrence| occurrence.occur)).0;
     let mut match_count = 0;
+    let deferred_start = self.deferred_map_errors.len();
 
     for (key, value) in candidates {
       if match_count >= max_matches {
         break;
       }
       if let Some(alternatives) = key_alternatives {
-        if !self.object_key_matches_alternatives(&key, alternatives)? {
+        if !self.match_unclaimed_choice_key(&key, alternatives)? {
           continue;
         }
       }
@@ -1471,11 +1536,21 @@ impl<'a> JSONValidator<'a> {
         }
         self.validated_keys.get_or_insert_with(Vec::new).push(key);
         match_count += 1;
+      } else if member_key_is_cut(entry) {
+        self.validated_keys.get_or_insert_with(Vec::new).push(key);
+        self.errors.extend(jv.errors);
+        break;
       } else {
         self.defer_optional_value_errors(entry, Some(&key), &jv.errors);
       }
     }
 
+    if let Some(reason) = self
+      .deferred_candidate_limit(deferred_start)
+      .filter(|_| match_count < min)
+    {
+      self.add_error(reason.into());
+    }
     self.validate_repeating_member_count(entry, match_count);
     self.state.data_location = current_location;
     self.state.occurrence = None;
@@ -1558,15 +1633,34 @@ impl<'a> JSONValidator<'a> {
       },
       _ => None,
     });
-    if !member_key_is_cut(entry)
-      && occurrence_bounds(entry.occur.as_ref().map(|occur| occur.occur)).0 == 0
-    {
+    if !member_key_is_cut(entry) {
+      let optional = occurrence_bounds(entry.occur.as_ref().map(|occur| occur.occur)).0 == 0;
       if let Some(key) = key {
-        self
-          .deferred_map_errors
-          .extend(errors.iter().cloned().map(|error| (key.to_owned(), error)));
+        self.deferred_map_errors.extend(
+          errors
+            .iter()
+            .filter(|error| optional || map_unwrap_limit_reason(&error.reason).is_some())
+            .map(|error| (key.to_owned(), error.clone())),
+        );
       }
     }
+  }
+
+  fn defer_candidate_limits(&mut self, key: &str, errors: &[ValidationError]) {
+    if let Some(error) = errors
+      .iter()
+      .find(|error| map_unwrap_limit_reason(&error.reason).is_some())
+    {
+      self
+        .deferred_map_errors
+        .push((key.to_owned(), error.clone()));
+    }
+  }
+
+  fn deferred_candidate_limit(&self, start: usize) -> Option<&'static str> {
+    self.deferred_map_errors[start..]
+      .iter()
+      .find_map(|(_, error)| map_unwrap_limit_reason(&error.reason))
   }
 
   fn rollback_optional_map_checkpoint(&mut self, checkpoint: MapCheckpoint<'a>) {
@@ -1578,7 +1672,10 @@ impl<'a> JSONValidator<'a> {
   }
 
   fn visit_closed_map(&mut self, group: &Group<'a>, keys: &[String]) -> visitor::Result<Error> {
-    let search = Arc::new(Mutex::new(MapChoiceSearch::default()));
+    let search = Arc::new(Mutex::new(MapChoiceSearch {
+      unwrap_diagnostics: MapUnwrapDiagnostics::for_map(keys.len()),
+      ..MapChoiceSearch::default()
+    }));
     let previous_search = self.map_choice_search.replace(search.clone());
     let previous_deferred = std::mem::take(&mut self.deferred_map_errors);
     let result = self.visit_map_candidates(group, keys, &search);
@@ -1670,8 +1767,23 @@ impl<'a> JSONValidator<'a> {
       let matched_before_coverage = self.errors.len() == error_count;
       if matched_before_coverage || !self.map_traversal_pruned() {
         self.validate_map_coverage(keys);
+      } else if let Some(reason) = self.deferred_map_errors.iter().find_map(|(key, error)| {
+        (!self
+          .validated_keys
+          .as_ref()
+          .is_some_and(|keys| keys.contains(key)))
+        .then(|| map_unwrap_limit_reason(&error.reason))
+        .flatten()
+      }) {
+        self.add_error(reason.into());
       }
-      if self.errors.len() == error_count {
+      let blocked = search
+        .lock()
+        .expect("map choice search lock")
+        .unwrap_diagnostics
+        .blocked
+        .is_some();
+      if self.errors.len() == error_count && !blocked {
         return Ok(());
       }
       for error in self.errors.drain(error_count..) {
@@ -1680,13 +1792,17 @@ impl<'a> JSONValidator<'a> {
         }
       }
       self.restore_map_checkpoint(checkpoint.clone());
-      if matched_before_coverage && has_unknown_key {
-        self.errors.extend(choice_errors);
-        return Ok(());
-      }
       let has_next = {
         let mut search = search.lock().expect("map choice search lock");
-        search.advance()
+        search.unwrap_diagnostics.fail_attempt();
+        if !(matched_before_coverage && has_unknown_key) && search.advance() {
+          true
+        } else {
+          if let Some(reason) = search.unwrap_diagnostics.failed {
+            self.add_error(reason.into());
+          }
+          false
+        }
       };
       if !has_next {
         self.errors.extend(choice_errors);
@@ -1709,11 +1825,14 @@ impl<'a> JSONValidator<'a> {
     // Key lookup can reassign earlier claims, so skipping a failed member
     // must restore the whole checkpoint, not just release its selected key.
     let checkpoint = self.map_checkpoint();
+    let prior_block = self.unwrap_block();
     let result = walk_group_entry(self, entry);
     if result.is_err() {
       self.restore_map_checkpoint(checkpoint);
     } else if self.errors.len() > checkpoint.errors.len() {
+      let child_limit = first_map_unwrap_limit(&self.errors[checkpoint.errors.len()..]);
       self.rollback_optional_map_checkpoint(checkpoint);
+      self.omit_optional_unwrap_attempt(prior_block, child_limit);
     }
     self.state.occurrence = None;
     result
@@ -1787,17 +1906,158 @@ impl<'a> JSONValidator<'a> {
     result
   }
 
-  fn visit_zero_minimum_group<F>(&mut self, max: Option<usize>, mut visit: F) -> Result
+  fn visit_map_unwrap(
+    &mut self,
+    target: &MapUnwrap<'a>,
+    occurrence: Option<&Occurrence<'a>>,
+  ) -> Result {
+    let (min, max) = occurrence_bounds(occurrence.map(|o| o.occur));
+    let claimed = self.claimed_map_key_count();
+    if min == 0
+      && (max == Some(0)
+        || self
+          .json
+          .as_object()
+          .is_some_and(|map| map.len() == claimed))
+    {
+      return Ok(());
+    }
+    let Some(group) = target.group.as_deref() else {
+      if let Some(reason) = target.limit {
+        self.record_unwrap_diagnostic(reason, min != 0);
+      }
+      return Ok(());
+    };
+    let marker = target.recursion_marker(&self.state, claimed);
+    if self.state.visited_rules.contains(&marker) {
+      if min != 0 {
+        self.add_error("recursive map unwrap without consuming a map entry".into());
+      }
+      return Ok(());
+    }
+    if MapUnwrap::at_depth_limit(&self.state) {
+      self.record_unwrap_diagnostic(MAP_UNWRAP_DEPTH_ERROR, min != 0);
+      return Ok(());
+    }
+    if !self.charge_map_work(1) {
+      self.record_unwrap_diagnostic(MAP_UNWRAP_TRAVERSAL_ERROR, min != 0);
+      return Ok(());
+    }
+    if let Some(reason) = target.limit {
+      self.record_unwrap_diagnostic(reason, false);
+    }
+    let _depth = self.enter_map_rule()?;
+    let scope = MapUnwrap::enter(&mut self.state, marker);
+    let result = if let (Some(occurrence), Some(member)) = (
+      occurrence.filter(|_| max.is_none()),
+      self.batchable_map_member(group, None, self, 0),
+    ) {
+      if self.charge_map_group_pass(min != 0) {
+        self.visit_batched_map_member(member, occurrence)
+      } else {
+        Ok(())
+      }
+    } else {
+      self.visit_map_group_repetitions(min, max, true, |v| v.visit_group(group))
+    };
+    scope.restore(&mut self.state);
+    result
+  }
+
+  fn charge_map_work(&self, units: usize) -> bool {
+    self.map_choice_search.as_ref().is_none_or(|search| {
+      search
+        .lock()
+        .expect("map choice search lock")
+        .unwrap_diagnostics
+        .charge(units)
+    })
+  }
+
+  fn charge_map_group_pass(&mut self, required: bool) -> bool {
+    let units = self
+      .json
+      .as_object()
+      .map_or(1, |object| object.len().max(1));
+    if self.charge_map_work(units) {
+      return true;
+    }
+    self.record_unwrap_diagnostic(MAP_GROUP_TRAVERSAL_ERROR, required);
+    false
+  }
+
+  fn record_unwrap_diagnostic(&mut self, reason: &'static str, blocking: bool) {
+    if let Some(search) = &self.map_choice_search {
+      search
+        .lock()
+        .expect("map choice search lock")
+        .unwrap_diagnostics
+        .record(reason, blocking);
+    }
+    if blocking {
+      self.add_error(reason.into());
+    }
+  }
+
+  fn unwrap_block(&self) -> Option<&'static str> {
+    self
+      .map_choice_search
+      .as_ref()?
+      .lock()
+      .expect("map choice search lock")
+      .unwrap_diagnostics
+      .blocked
+  }
+
+  fn omit_optional_unwrap_attempt(
+    &mut self,
+    prior_block: Option<&'static str>,
+    child_limit: Option<&'static str>,
+  ) {
+    if let Some(search) = &self.map_choice_search {
+      let mut search = search.lock().expect("map choice search lock");
+      search.unwrap_diagnostics.omit_optional_attempt(prior_block);
+      if let Some(reason) = child_limit {
+        search.unwrap_diagnostics.record(reason, false);
+      }
+    } else if let Some(reason) = child_limit {
+      self.add_error(reason.into());
+    }
+  }
+
+  fn visit_zero_minimum_group<F>(&mut self, max: Option<usize>, visit: F) -> Result
+  where
+    F: FnMut(&mut Self) -> Result,
+  {
+    self.visit_map_group_repetitions(0, max, false, visit)
+  }
+
+  fn visit_map_group_repetitions<F>(
+    &mut self,
+    min: usize,
+    max: Option<usize>,
+    meter_traversal: bool,
+    mut visit: F,
+  ) -> Result
   where
     F: FnMut(&mut Self) -> Result,
   {
     let prior_occurrence = self.state.occurrence;
+    let meter_repetition = meter_traversal && !matches!(max, Some(0 | 1));
+    if meter_repetition && !self.charge_map_group_pass(min != 0) {
+      return Ok(());
+    }
     // The occurrence repeats complete groups, not each member inside the group.
     let group_checkpoint = self.map_checkpoint();
     let mut count = 0;
     while max.is_none_or(|max| count < max) {
+      if meter_repetition && count != 0 && !self.charge_map_group_pass(count < min) {
+        self.state.occurrence = prior_occurrence;
+        return Ok(());
+      }
       let checkpoint = self.map_checkpoint();
       let consumed = self.claimed_map_key_count();
+      let prior_block = self.unwrap_block();
       self.state.occurrence = None;
       if let Err(error) = visit(self) {
         self.restore_map_checkpoint(group_checkpoint);
@@ -1805,13 +2065,27 @@ impl<'a> JSONValidator<'a> {
         return Err(error);
       }
       if self.errors.len() > checkpoint.errors.len() {
-        self.rollback_optional_map_checkpoint(checkpoint);
-        break;
+        if count >= min {
+          let child_limit = first_map_unwrap_limit(&self.errors[checkpoint.errors.len()..]);
+          self.rollback_optional_map_checkpoint(checkpoint);
+          self.omit_optional_unwrap_attempt(prior_block, child_limit);
+        } else {
+          let errors = self.errors.split_off(checkpoint.errors.len());
+          self.rollback_optional_map_checkpoint(checkpoint);
+          self.errors.extend(errors);
+        }
+        self.state.occurrence = prior_occurrence;
+        return Ok(());
+      }
+      if self.claimed_map_key_count() <= consumed {
+        // A successful empty group can meet the remaining minimum.
+        self.state.occurrence = prior_occurrence;
+        return Ok(());
       }
       count += 1;
-      if self.claimed_map_key_count() <= consumed {
-        break;
-      }
+    }
+    if count < min {
+      self.add_error(format!("expected at least {min} map group occurrences"));
     }
     self.state.occurrence = prior_occurrence;
     Ok(())
@@ -2195,11 +2469,15 @@ impl<'a> JSONValidator<'a> {
       return Ok(false);
     }
 
+    let mut incomplete = None;
     let Some(compatibility) = claim_compatibility(&claims, candidates.len(), |claim, pair| {
       let (key, value) = &candidates[pair];
-      self.pair_satisfies_member(claim, key, value)
+      let (matched, limit) = self.probe_member_pair(claim, key, value)?;
+      incomplete = incomplete.or(limit);
+      Ok(matched)
     })?
     else {
+      self.record_failed_reassignment(incomplete);
       return Ok(false);
     };
 
@@ -2220,11 +2498,18 @@ impl<'a> JSONValidator<'a> {
         &classes,
         &mut positions,
       ) {
+        self.record_failed_reassignment(incomplete);
         return Ok(false);
       }
     }
 
     self.commit_choice_assignment(&movable, &claims, &candidates, &pair_owners)
+  }
+
+  fn record_failed_reassignment(&mut self, incomplete: Option<&'static str>) {
+    if let Some(reason) = incomplete {
+      self.record_unwrap_diagnostic(reason, false);
+    }
   }
 
   /// Commit a solved assignment: movable claims move to their new keys and
@@ -2277,20 +2562,39 @@ impl<'a> JSONValidator<'a> {
     Ok(true)
   }
 
-  fn object_key_matches_alternatives(
-    &self,
+  fn match_unclaimed_choice_key(
+    &mut self,
     key: &str,
     alternatives: &[Type1<'a>],
   ) -> std::result::Result<bool, Error> {
+    let (matched, incomplete) = self.probe_choice_key(key, alternatives)?;
+    if let Some(error) = incomplete {
+      self.deferred_map_errors.push((key.to_owned(), error));
+    }
+    Ok(matched)
+  }
+
+  fn probe_choice_key(
+    &self,
+    key: &str,
+    alternatives: &[Type1<'a>],
+  ) -> std::result::Result<(bool, Option<ValidationError>), Error> {
+    let mut incomplete = None;
     for alternative in alternatives {
       let mut probe = self.new_with_recursion_state(Value::String(key.to_string()));
       probe.state.data_location = key_probe_location(&self.state.data_location, &key);
       probe.visit_type1(alternative)?;
       if probe.errors.is_empty() {
-        return Ok(true);
+        return Ok((true, None));
       }
+      incomplete = incomplete.or_else(|| {
+        probe
+          .errors
+          .into_iter()
+          .find(|error| map_unwrap_limit_reason(&error.reason).is_some())
+      });
     }
-    Ok(false)
+    Ok((false, incomplete))
   }
 
   fn object_value_errors(
@@ -2376,19 +2680,71 @@ impl<'a> JSONValidator<'a> {
       }
       Type2::Map { .. } => {
         if let Value::Object(_) = self.json.as_ref() {
-          self.state.ctrl = Some(ControlOperator::EQ);
-          self.state.is_ctrl_map_equality = true;
-          self.visit_type2(controller)?;
-          self.state.ctrl = None;
-          self.state.is_ctrl_map_equality = false;
-          return Ok(());
+          let mut probe = self.clone();
+          probe.errors.clear();
+          probe.state.ctrl = None;
+          probe.state.is_ctrl_map_equality = false;
+          probe.visit_type2(target)?;
+          if !probe.errors.is_empty() {
+            self.errors.append(&mut probe.errors);
+            return Ok(());
+          }
+          let ctrl = self.state.ctrl.replace(ControlOperator::EQ);
+          // Closed-map matching checks actual coverage, including repetitions.
+          let equality = std::mem::replace(&mut self.state.is_ctrl_map_equality, false);
+          let result = self.visit_type2(controller);
+          self.state.ctrl = ctrl;
+          self.state.is_ctrl_map_equality = equality;
+          return result;
         }
+        self.add_error(format!("expected map object {}, got {}", target, self.json));
       }
       _ => self.add_error(format!(
         "target for .eq operator must be a string, numerical, array or map data type, got {}",
         target
       )),
     }
+    Ok(())
+  }
+
+  fn validate_map_inequality(&mut self, target: &Type2<'a>, controller: &Type2<'a>) -> Result {
+    let mut target_validator = self.clone();
+    target_validator.errors.clear();
+    target_validator.state.ctrl = None;
+    target_validator.state.is_ctrl_map_equality = false;
+    target_validator.visit_type2(target)?;
+    if !target_validator.errors.is_empty() {
+      self.errors.append(&mut target_validator.errors);
+      return Ok(());
+    }
+
+    let mut candidate = self.clone();
+    candidate.errors.clear();
+    candidate.state.ctrl = Some(ControlOperator::EQ);
+    candidate.state.is_ctrl_map_equality = false;
+    candidate.numeric_context.enter_negative(&self.state);
+    candidate.visit_type2(controller)?;
+    if candidate.errors.is_empty() {
+      self.add_error("map must not match the .ne controller".into());
+    } else if let Some(reason) = candidate
+      .errors
+      .iter()
+      .find_map(|e| map_unwrap_limit_reason(&e.reason))
+    {
+      self.add_error(reason.into());
+    }
+    Ok(())
+  }
+
+  fn visit_intersection_operand(&mut self, operand: &Type2<'a>) -> Result {
+    if !self.json.is_object() || self.state.is_member_key {
+      return self.visit_type2(operand);
+    }
+    let mut probe = self.new_with_recursion_state(self.json.clone());
+    probe.state = self.state.clone();
+    probe.visit_type2(operand)?;
+    self.state = probe.state;
+    self.errors.extend(probe.errors);
     Ok(())
   }
 
@@ -2653,6 +3009,9 @@ impl<'a> JSONValidator<'a> {
       if let Some(end) = self.seq_match_group_choice(gc, elems, cursor, ctx)? {
         return Ok(Some(end));
       }
+      if ctx.unwrap_limit.is_some() {
+        break;
+      }
     }
 
     Ok(None)
@@ -2713,13 +3072,7 @@ impl<'a> JSONValidator<'a> {
       GroupEntry::InlineGroup { occur, .. } => occur.as_ref().map(|o| o.occur),
     };
 
-    let (min, max) = match occur {
-      None => (1, Some(1)),
-      Some(Occur::Optional { .. }) => (0, Some(1)),
-      Some(Occur::ZeroOrMore { .. }) => (0, None),
-      Some(Occur::OneOrMore { .. }) => (1, None),
-      Some(Occur::Exact { lower, upper, .. }) => (lower.unwrap_or(0), upper),
-    };
+    let (min, max) = occurrence_bounds(occur);
 
     let mut cur = cursor;
     let mut count = 0usize;
@@ -2736,6 +3089,7 @@ impl<'a> JSONValidator<'a> {
           }
           cur = next;
         }
+        None if ctx.unwrap_limit.is_some() => return Ok(None),
         None => break,
       }
     }
@@ -2804,35 +3158,33 @@ impl<'a> JSONValidator<'a> {
         // referenced rule's group as a subsequence, not as a single element
         // (a member key, being annotation-only in an array context, does not
         // change this)
-        if ge.entry_type.type_choices.len() == 1 {
-          let tc = &ge.entry_type.type_choices[0];
-          if tc.type1.operator.is_none() {
-            if let Type2::Unwrap {
-              ident,
-              generic_args,
-              ..
-            } = &tc.type1.type2
-            {
-              if let Some(rule) = unwrap_rule_from_ident(self.state.cddl, ident) {
-                if let Rule::Type { rule: trule, .. } = rule {
-                  if trule
-                    .value
-                    .type_choices
-                    .iter()
-                    .any(|tc| matches!(tc.type1.type2, Type2::Array { .. } | Type2::Map { .. }))
-                  {
-                    return self.seq_match_unwrap(
-                      ident,
-                      generic_args.as_ref(),
-                      rule,
-                      elems,
-                      cursor,
-                      ctx,
-                    );
-                  }
-                }
+        if let Some((ident, args)) = unwrap_operand(&ge.entry_type) {
+          if let Some(target) = MapUnwrap::from_sequence_entry(
+            &self.state,
+            ident,
+            args,
+            &self.map_replay_budget.unwrap_work,
+          )
+          .map_err(|reason| Error::from_validator(self, reason.into()))?
+          {
+            let (group, scope) = match target.enter_sequence(&mut self.state, cursor) {
+              Ok(Some(scope)) => scope,
+              Ok(None) => {
+                ctx.unwrap_limit = ctx.unwrap_limit.or(target.limit);
+                return Ok(None);
               }
+              Err(reason) => {
+                ctx.unwrap_limit = ctx.unwrap_limit.or(Some(reason));
+                return Ok(None);
+              }
+            };
+            let result = self.seq_match_group(group, elems, cursor, ctx);
+            scope.restore(&mut self.state);
+            ctx.partial_unwrap_limit = ctx.partial_unwrap_limit.or(target.limit);
+            if matches!(result, Ok(None)) {
+              ctx.unwrap_limit = ctx.unwrap_limit.or(target.limit);
             }
+            return result;
           }
         }
 
@@ -2895,76 +3247,11 @@ impl<'a> JSONValidator<'a> {
     if let Some(grule) = grule {
       result = self.seq_match_entry(&grule.entry, elems, cursor, ctx)?;
     }
-    if result.is_none() {
+    if result.is_none() && ctx.unwrap_limit.is_none() {
       for alt in alternates {
         result = self.seq_match_entry(alt, elems, cursor, ctx)?;
-        if result.is_some() {
+        if result.is_some() || ctx.unwrap_limit.is_some() {
           break;
-        }
-      }
-    }
-
-    self.state.eval_generic_rule = prev_eval;
-    if let Some(prev) = prev_generic_rules {
-      self.state.generic_rules = prev;
-    }
-    ctx.active_group_refs.pop();
-
-    Ok(result)
-  }
-
-  /// Match an unwrapped rule (~rule, RFC 8610 3.7) as a subsequence: the
-  /// group inside the referenced array/map rule is matched in place
-  fn seq_match_unwrap(
-    &mut self,
-    ident: &Identifier<'a>,
-    generic_args: Option<&GenericArgs<'a>>,
-    rule: &'a Rule<'a>,
-    elems: &[Value],
-    cursor: usize,
-    ctx: &mut ArraySeqCtx<'a, ValidationError>,
-  ) -> std::result::Result<Option<usize>, Error> {
-    // Guard against recursive unwrap references that would loop without
-    // consuming elements (e.g. a = [~b], b = [~b])
-    let key = (ident.ident, cursor);
-    if ctx.active_group_refs.contains(&key) {
-      return Ok(None);
-    }
-    ctx.active_group_refs.push(key);
-
-    // Snapshot generic state so args registered for this (possibly failing,
-    // speculative) descent don't leak into sibling alternatives or later
-    // iterations
-    let prev_eval = self.state.eval_generic_rule;
-    let prev_generic_rules = generic_args.map(|_| self.state.generic_rules.clone());
-    if let Some(ga) = generic_args {
-      let resolved_args = self.resolve_generic_arguments(ga)?;
-      if let Some(gr) = self
-        .state
-        .generic_rules
-        .iter_mut()
-        .find(|gr| gr.name == ident.ident)
-      {
-        gr.args.extend(resolved_args);
-      } else if let Some(params) = generic_params_from_rule(rule) {
-        self.state.generic_rules.push(GenericRule {
-          name: ident.ident,
-          params,
-          args: resolved_args,
-        });
-      }
-
-      self.state.eval_generic_rule = Some(ident.ident);
-    }
-
-    let mut result = None;
-    if let Rule::Type { rule: trule, .. } = rule {
-      for tc in trule.value.type_choices.iter() {
-        if let Type2::Array { group, .. } | Type2::Map { group, .. } = &tc.type1.type2 {
-          result = self.seq_match_group(group, elems, cursor, ctx)?;
-          if result.is_some() {
-            break;
-          }
         }
       }
     }
@@ -3011,6 +3298,11 @@ impl<'a> JSONValidator<'a> {
     if jv.errors.is_empty() {
       Ok(Some(cursor + 1))
     } else {
+      ctx.unwrap_limit = ctx.unwrap_limit.or_else(|| {
+        jv.errors
+          .iter()
+          .find_map(|error| map_unwrap_limit_reason(&error.reason))
+      });
       ctx.note_failure(cursor, jv.errors);
       Ok(None)
     }
@@ -3035,6 +3327,16 @@ impl<'a> Validator<'a, '_, Error> for JSONValidator<'a> {
     }
 
     if !self.errors.is_empty() {
+      let limit = self
+        .errors
+        .iter()
+        .find_map(|e| map_unwrap_limit_reason(&e.reason));
+      if let Some(reason) = limit {
+        return Err(Error::MapUnwrapLimit {
+          reason,
+          errors: self.errors.clone(),
+        });
+      }
       return Err(Error::Validation(self.errors.clone()));
     }
 
@@ -3121,6 +3423,18 @@ impl<'a> Visitor<'a, '_, Error> for JSONValidator<'a> {
     }
 
     self.visit_group_entry(&gr.entry)
+  }
+
+  fn visit_type1(&mut self, t: &Type1<'a>) -> visitor::Result<Error> {
+    let control = self.state.ctrl;
+    match walk_type1(self, t) {
+      Err(Error::MapUnwrapLimit { reason, .. }) => {
+        self.state.ctrl = control;
+        self.add_error(reason.into());
+        Ok(())
+      }
+      result => result,
+    }
   }
 
   fn visit_type(&mut self, t: &Type<'a>) -> visitor::Result<Error> {
@@ -3218,7 +3532,7 @@ impl<'a> Visitor<'a, '_, Error> for JSONValidator<'a> {
     }
 
     // Map equality/inequality validation
-    if self.state.is_ctrl_map_equality {
+    if needs_map_entry_count(&self.state, g) {
       if let Some(t) = &self.state.ctrl {
         if let Value::Object(o) = self.json.as_ref() {
           let entry_counts = entry_counts_from_group(self.state.cddl, g);
@@ -3413,14 +3727,7 @@ impl<'a> Visitor<'a, '_, Error> for JSONValidator<'a> {
           }
         }
         Type2::Map { .. } => {
-          if let Value::Object(_) = self.json.as_ref() {
-            self.state.ctrl = Some(ctrl);
-            self.state.is_ctrl_map_equality = true;
-            self.visit_type2(controller)?;
-            self.state.ctrl = None;
-            self.state.is_ctrl_map_equality = false;
-            return Ok(());
-          }
+          return self.validate_map_inequality(target, controller);
         }
         _ => self.add_error(format!(
           "target for .ne operator must be a string, numerical, array or map data type, got {}",
@@ -3460,21 +3767,21 @@ impl<'a> Visitor<'a, '_, Error> for JSONValidator<'a> {
       },
       ControlOperator::AND => {
         self.state.ctrl = Some(ctrl);
-        self.visit_type2(target)?;
-        self.visit_type2(controller)?;
+        self.visit_intersection_operand(target)?;
+        self.visit_intersection_operand(controller)?;
         self.state.ctrl = None;
       }
       ControlOperator::WITHIN => {
         self.state.ctrl = Some(ctrl);
         let error_count = self.errors.len();
-        self.visit_type2(target)?;
+        self.visit_intersection_operand(target)?;
         let no_errors = self.errors.len() == error_count;
-        self.visit_type2(controller)?;
-        if no_errors && self.errors.len() > error_count {
-          for _ in 0..self.errors.len() - error_count {
-            self.errors.pop();
-          }
-
+        self.visit_intersection_operand(controller)?;
+        if no_errors
+          && self.errors.len() > error_count
+          && first_map_unwrap_limit(&self.errors[error_count..]).is_none()
+        {
+          self.errors.truncate(error_count);
           self.add_error(format!(
             "expected type {} .within type {}, got {}",
             target, controller, self.json,
@@ -4202,7 +4509,11 @@ impl<'a> Visitor<'a, '_, Error> for JSONValidator<'a> {
 
           let elems = a.clone();
           let mut ctx = ArraySeqCtx::default();
-          match self.seq_match_group(group, &elems, 0, &mut ctx)? {
+          let matched = self.seq_match_group(group, &elems, 0, &mut ctx)?;
+          if let Some(reason) = ctx.coverage_limit(matched, elems.len()) {
+            self.add_error(reason.into());
+          }
+          match matched {
             Some(end) if end == elems.len() => (),
             Some(end) => {
               self.add_error(format!(
@@ -4293,6 +4604,27 @@ impl<'a> Visitor<'a, '_, Error> for JSONValidator<'a> {
         generic_args,
         ..
       } => {
+        if let Some(operand) = inline_unwrap_operand(ident, generic_args.as_ref()) {
+          let resolved = MapUnwrap::keep_limit(self.map_replay_budget.unwrap_work.resolve(
+            self.state.cddl,
+            ident,
+            std::slice::from_ref(operand),
+            MapUnwrapMode::Value,
+          ))
+          .map_err(|reason| Error::from_validator(self, reason.into()))?;
+          if let Some(value) = &resolved.value {
+            let before = self.errors.len();
+            self.visit_type(value)?;
+            if let Some(reason) = resolved.limit.filter(|_| self.errors.len() > before) {
+              self.add_error(reason.into());
+            }
+            return Ok(());
+          }
+          if let Some(reason) = resolved.limit {
+            self.add_error(reason.into());
+            return Ok(());
+          }
+        }
         // Per
         // https://github.com/w3c/did-spec-registries/pull/138#issuecomment-719739215,
         // strip tag and validate underlying type
@@ -4307,7 +4639,14 @@ impl<'a> Visitor<'a, '_, Error> for JSONValidator<'a> {
         }
 
         if let Some(rule) = unwrap_rule_from_ident(self.state.cddl, ident) {
-          return self.visit_rule(rule);
+          let (marker, recursive) = self.rule_recursion_marker(ident);
+          if recursive {
+            return self.record_numeric_cycle(
+              &marker,
+              format!("Recursive unwrap reference detected: {}", ident),
+            );
+          }
+          return self.visit_named_rule_path(marker, |validator| validator.visit_rule(rule));
         }
 
         self.add_error(format!(
@@ -4616,12 +4955,8 @@ impl<'a> Visitor<'a, '_, Error> for JSONValidator<'a> {
             && (is_ident_string_data_type(self.state.cddl, ident)
               || is_ident_any_type(self.state.cddl, ident))
           {
-            if let Some((k, v)) = o.iter().find(|(k, _)| {
-              !self
-                .validated_keys
-                .as_ref()
-                .is_some_and(|keys| keys.contains(*k))
-            }) {
+            let claimed: HashSet<_> = self.validated_keys.iter().flatten().collect();
+            if let Some((k, v)) = o.iter().find(|(k, _)| !claimed.contains(*k)) {
               self
                 .validated_keys
                 .get_or_insert(vec![k.clone()])
@@ -4658,12 +4993,8 @@ impl<'a> Visitor<'a, '_, Error> for JSONValidator<'a> {
             && (is_ident_string_data_type(self.state.cddl, ident)
               || is_ident_any_type(self.state.cddl, ident))
           {
-            if let Some((k, v)) = o.iter().find(|(k, _)| {
-              !self
-                .validated_keys
-                .as_ref()
-                .is_some_and(|keys| keys.contains(*k))
-            }) {
+            let claimed: HashSet<_> = self.validated_keys.iter().flatten().collect();
+            if let Some((k, v)) = o.iter().find(|(k, _)| !claimed.contains(*k)) {
               self
                 .validated_keys
                 .get_or_insert(vec![k.clone()])
@@ -4698,13 +5029,11 @@ impl<'a> Visitor<'a, '_, Error> for JSONValidator<'a> {
           if is_ident_string_data_type(self.state.cddl, ident)
             || is_ident_any_type(self.state.cddl, ident)
           {
+            let claimed: HashSet<_> = self.validated_keys.iter().flatten().collect();
             let map_entry_candidates = o
               .iter()
-              .filter_map(|(k, v)| match &self.validated_keys {
-                Some(keys) if !keys.contains(k) => Some((k.clone(), v.clone())),
-                Some(_) => None,
-                None => Some((k.clone(), v.clone())),
-              })
+              .filter(|(key, _)| !claimed.contains(*key))
+              .map(|(key, value)| (key.clone(), value.clone()))
               .collect::<Vec<_>>();
 
             self.map_entry_candidates = Some(map_entry_candidates);
@@ -4868,18 +5197,27 @@ impl<'a> Visitor<'a, '_, Error> for JSONValidator<'a> {
     occur: Option<&Occurrence<'a>>,
     g: &Group<'a>,
   ) -> visitor::Result<Error> {
-    let may_be_absent = occurrence_bounds(occur.map(|o| o.occur)).0 == 0;
-    if !may_be_absent || !matches!(self.json.as_ref(), Value::Object(_)) {
+    let (min, max) = occurrence_bounds(occur.map(|o| o.occur));
+    if !self.json.is_object() {
       return walk_inline_group_entry(self, occur, g);
     }
-    let max = occurrence_bounds(occur.map(|o| o.occur)).1;
-    if self.skip_proven_optional_choices(g, None, max != Some(0))? {
+    let meter_traversal = !matches!(max, Some(0 | 1))
+      && MapUnwrapReachability::in_choices(&self.state, &g.group_choices);
+    if min != 0 && !meter_traversal {
+      return walk_inline_group_entry(self, occur, g);
+    }
+    if min == 0 && self.skip_proven_optional_choices(g, None, max != Some(0))? {
       return Ok(());
     }
     if let (Some(member), Some(occurrence)) = (self.batchable_map_member(g, None, self, 0), occur) {
+      if meter_traversal && !self.charge_map_group_pass(min != 0) {
+        return Ok(());
+      }
       return self.visit_batched_map_member(member, occurrence);
     }
-    self.visit_zero_minimum_group(max, |validator| validator.visit_group(g))
+    self.visit_map_group_repetitions(min, max, meter_traversal, |validator| {
+      validator.visit_group(g)
+    })
   }
 
   fn visit_memberkey(&mut self, mk: &MemberKey<'a>) -> visitor::Result<Error> {

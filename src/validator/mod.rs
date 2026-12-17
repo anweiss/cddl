@@ -21,17 +21,24 @@ use numeric_sets::*;
 use crate::ast::Span;
 use crate::{
   ast::{
-    GenericArgs, Group, GroupChoice, GroupEntry, GroupRule, Identifier, MemberKey, Occur,
-    RangeCtlOp, Rule, Type, Type1, Type2, TypeChoice, TypeRule, ValueMemberKeyEntry, CDDL,
+    GenericArg, GenericArgs, Group, GroupChoice, GroupEntry, GroupRule, Identifier, MemberKey,
+    Occur, RangeCtlOp, Rule, Type, Type1, Type2, TypeChoice, TypeRule, ValueMemberKeyEntry, CDDL,
   },
   token::{self, *},
   visitor::Visitor,
 };
 
+#[cfg(any(feature = "json", feature = "cbor"))]
+use std::borrow::Cow;
 use std::collections::{HashMap, HashSet};
 use std::convert::TryFrom;
 use std::error::Error;
 use std::rc::Rc;
+#[cfg(any(feature = "json", feature = "cbor"))]
+use std::{
+  collections::VecDeque,
+  sync::{Arc, Mutex},
+};
 
 #[cfg(feature = "cbor")]
 use cbor::CBORValidator;
@@ -675,45 +682,880 @@ pub fn text_value_from_type2<'a>(cddl: &'a CDDL, t2: &'a Type2<'a>) -> Option<&'
 
 /// Unwrap array, map or tag type rule from ident
 pub fn unwrap_rule_from_ident<'a>(cddl: &'a CDDL, ident: &Identifier) -> Option<&'a Rule<'a>> {
-  cddl.rules.iter().find_map(|r| match r {
-    Rule::Type {
-      rule:
-        TypeRule {
-          name,
-          is_type_choice_alternate,
-          value: Type { type_choices, .. },
-          ..
-        },
-      ..
-    } if name == ident && !is_type_choice_alternate => {
-      let match_fn = |tc: &TypeChoice| {
-        matches!(
-          tc.type1.type2,
-          Type2::Map { .. } | Type2::Array { .. } | Type2::TaggedData { .. }
-        )
-      };
-
-      if type_choices.iter().any(match_fn) {
-        Some(r)
-      } else if let Some(ident) = type_choices.iter().find_map(|tc| {
-        if let Type2::Typename {
-          ident,
-          generic_args: None,
-          ..
-        } = &tc.type1.type2
-        {
-          Some(ident)
-        } else {
-          None
-        }
-      }) {
-        unwrap_rule_from_ident(cddl, ident)
+  let mut name = ident.clone();
+  let mut visited = HashSet::new();
+  while visited.insert(qualified_ident_key(&name)) {
+    let rule = rule_from_ident(cddl, &name)?;
+    let Rule::Type {
+      rule: definition, ..
+    } = rule
+    else {
+      return None;
+    };
+    let choices = &definition.value.type_choices;
+    if choices.iter().any(|choice| {
+      matches!(
+        choice.type1.type2,
+        Type2::Map { .. } | Type2::Array { .. } | Type2::TaggedData { .. }
+      )
+    }) {
+      return Some(rule);
+    }
+    name = choices.iter().find_map(|choice| {
+      if let Type2::Typename {
+        ident,
+        generic_args: None,
+        ..
+      } = &choice.type1.type2
+      {
+        Some(ident.clone())
       } else {
         None
       }
+    })?;
+  }
+  None
+}
+
+#[cfg(any(feature = "json", feature = "cbor"))]
+const MAP_UNWRAP_MARKER: &str = "#map-unwrap\0";
+
+#[cfg(any(feature = "json", feature = "cbor"))]
+const MAX_ACTIVE_MAP_RULE_CALLS: usize = 64;
+
+const INLINE_UNWRAP: &str = "#inline-unwrap\0";
+
+#[cfg(any(feature = "json", feature = "cbor"))]
+const MAX_MAP_UNWRAP_DEPTH: usize = 32;
+
+#[cfg(any(feature = "json", feature = "cbor"))]
+const MAX_MAP_UNWRAP_WORK: usize = 16_384;
+
+#[cfg(any(feature = "json", feature = "cbor"))]
+const MAP_UNWRAP_CACHE_SIZE: usize = 32;
+
+#[cfg(any(feature = "json", feature = "cbor"))]
+const MAP_UNWRAP_DEPTH_ERROR: &str = "map unwrap recursion limit exceeded";
+
+#[cfg(any(feature = "json", feature = "cbor"))]
+const MAP_RULE_DEPTH_ERROR: &str = "map rule recursion limit exceeded";
+
+#[cfg(any(feature = "json", feature = "cbor"))]
+const MAP_UNWRAP_TRAVERSAL_ERROR: &str = "map unwrap traversal limit exceeded";
+
+#[cfg(any(feature = "json", feature = "cbor"))]
+const MAP_GROUP_TRAVERSAL_ERROR: &str = "map group traversal limit exceeded";
+
+#[cfg(any(feature = "json", feature = "cbor"))]
+fn map_unwrap_limit_reason(reason: &str) -> Option<&'static str> {
+  [
+    MAP_UNWRAP_DEPTH_ERROR,
+    MAP_RULE_DEPTH_ERROR,
+    MAP_UNWRAP_TRAVERSAL_ERROR,
+    MAP_GROUP_TRAVERSAL_ERROR,
+    "map unwrap work limit exceeded",
+    "map unwrap choice replay limit exceeded",
+    "map unwrap generic argument resolution limit exceeded",
+    "map unwrap generic alias depth limit exceeded",
+    "map unwrap alias expansion limit exceeded",
+    "map unwrap generic substitution limit exceeded",
+    "cannot unwrap an operand with an outer control operator",
+  ]
+  .iter()
+  .copied()
+  .find(|limit| *limit == reason)
+}
+
+#[cfg(any(feature = "json", feature = "cbor"))]
+#[derive(Clone, Copy, PartialEq, Eq, Hash)]
+enum MapUnwrapMode {
+  Map,
+  Sequence,
+  Value,
+}
+
+#[cfg(any(feature = "json", feature = "cbor"))]
+struct MapUnwrapWork<'a> {
+  cache: Mutex<MapUnwrapCache<'a>>,
+}
+
+#[cfg(any(feature = "json", feature = "cbor"))]
+struct MapUnwrapCache<'a> {
+  remaining: usize,
+  definitions: Option<MapUnwrapDefinitions<'a>>,
+  borrowed: HashMap<(MapUnwrapMode, String), Arc<MapUnwrap<'a>>>,
+  entries: VecDeque<(MapUnwrapMode, Arc<MapUnwrap<'a>>)>,
+}
+
+#[cfg(any(feature = "json", feature = "cbor"))]
+type MapUnwrapDefinitions<'a> = HashMap<String, Vec<&'a TypeRule<'a>>>;
+
+#[cfg(any(feature = "json", feature = "cbor"))]
+impl Default for MapUnwrapWork<'_> {
+  fn default() -> Self {
+    Self::new(MAX_MAP_UNWRAP_WORK)
+  }
+}
+
+#[cfg(any(feature = "json", feature = "cbor"))]
+impl<'a> MapUnwrapWork<'a> {
+  fn new(remaining: usize) -> Self {
+    Self {
+      cache: Mutex::new(MapUnwrapCache {
+        remaining,
+        definitions: None,
+        borrowed: HashMap::new(),
+        entries: VecDeque::new(),
+      }),
     }
+  }
+
+  fn resolve(
+    &self,
+    cddl: &'a CDDL<'a>,
+    name: &Identifier<'a>,
+    args: &[Type1<'a>],
+    mode: MapUnwrapMode,
+  ) -> Result<Arc<MapUnwrap<'a>>, &'static str> {
+    let key = (
+      mode,
+      generic_instantiation_key(&qualified_ident_key(name), args),
+    );
+    let mut cache = self.cache.lock().expect("map unwrap cache lock");
+    if let Some(target) = cache.borrowed.get(&key) {
+      return Ok(Arc::clone(target));
+    }
+    if let Some(index) = cache
+      .entries
+      .iter()
+      .position(|(kind, target)| (*kind, &target.identity) == (key.0, &key.1))
+    {
+      let entry = cache.entries.remove(index).expect("cache position exists");
+      let target = entry.1.clone();
+      cache.entries.push_front(entry);
+      return Ok(target);
+    }
+    cache.remaining = cache
+      .remaining
+      .checked_sub(1 + key.1.len() / 256)
+      .ok_or("map unwrap work limit exceeded")?;
+    let MapUnwrapCache {
+      definitions,
+      remaining,
+      ..
+    } = &mut *cache;
+    let definitions = definitions.get_or_insert_with(|| {
+      let mut definitions = MapUnwrapDefinitions::new();
+      for rule in &cddl.rules {
+        if let Rule::Type { rule, .. } = rule {
+          definitions
+            .entry(qualified_ident_key(&rule.name))
+            .or_default()
+            .push(rule);
+        }
+      }
+      definitions
+    });
+    let target = Arc::new(MapUnwrap::resolve(
+      definitions,
+      remaining,
+      name,
+      args,
+      key.1.clone(),
+      mode,
+    )?);
+    // The work allowance bounds identities, but only owned expansions retain ASTs.
+    if matches!(target.group, Some(Cow::Borrowed(_))) && target.value.is_none() {
+      cache.borrowed.insert(key, Arc::clone(&target));
+    } else {
+      if cache.entries.len() == MAP_UNWRAP_CACHE_SIZE {
+        cache.entries.pop_back();
+      }
+      cache.entries.push_front((mode, Arc::clone(&target)));
+    }
+    Ok(target)
+  }
+}
+
+#[cfg(any(feature = "json", feature = "cbor"))]
+struct MapUnwrapDiagnostics {
+  blocked: Option<&'static str>,
+  partial: Option<&'static str>,
+  failed: Option<&'static str>,
+  remaining: usize,
+}
+
+#[cfg(any(feature = "json", feature = "cbor"))]
+impl Default for MapUnwrapDiagnostics {
+  fn default() -> Self {
+    Self::for_map(0)
+  }
+}
+
+#[cfg(any(feature = "json", feature = "cbor"))]
+impl MapUnwrapDiagnostics {
+  fn allowance_for_map(pairs: usize) -> usize {
+    MAX_MAP_UNWRAP_WORK.saturating_add(pairs.saturating_mul(MAX_ACTIVE_MAP_RULE_CALLS))
+  }
+
+  fn for_map(pairs: usize) -> Self {
+    Self {
+      blocked: None,
+      partial: None,
+      failed: None,
+      remaining: Self::allowance_for_map(pairs),
+    }
+  }
+
+  fn charge(&mut self, work: usize) -> bool {
+    let Some(remaining) = self.remaining.checked_sub(work) else {
+      return false;
+    };
+    self.remaining = remaining;
+    true
+  }
+
+  fn omit_optional_attempt(&mut self, prior_block: Option<&'static str>) {
+    if self.blocked != prior_block {
+      self.partial = self.partial.or(self.blocked);
+      self.blocked = prior_block;
+    }
+  }
+
+  fn record(&mut self, reason: &'static str, blocking: bool) {
+    if blocking {
+      self.blocked.get_or_insert(reason);
+    } else {
+      self.partial.get_or_insert(reason);
+    }
+  }
+
+  fn fail_attempt(&mut self) {
+    // Coverage and siblings can reject even a locally matched partial expansion.
+    let blocked = self.blocked.take();
+    let limit = blocked.or(self.partial.take());
+    if self.failed.is_none() {
+      self.failed = limit;
+    }
+  }
+}
+
+#[cfg(any(feature = "json", feature = "cbor"))]
+fn map_unwrap_operand<'a, 'b>(
+  entry: &'b ValueMemberKeyEntry<'a>,
+) -> Option<(&'b Identifier<'a>, Option<&'b GenericArgs<'a>>)> {
+  if entry.member_key.is_some() {
+    return None;
+  }
+  unwrap_operand(&entry.entry_type)
+}
+
+#[cfg(any(feature = "json", feature = "cbor"))]
+fn unwrap_operand<'a, 'b>(
+  value: &'b Type<'a>,
+) -> Option<(&'b Identifier<'a>, Option<&'b GenericArgs<'a>>)> {
+  let [choice] = value.type_choices.as_slice() else {
+    return None;
+  };
+  match (&choice.type1.operator, &choice.type1.type2) {
+    (
+      None,
+      Type2::Unwrap {
+        ident,
+        generic_args,
+        ..
+      },
+    ) => Some((ident, generic_args.as_ref())),
     _ => None,
-  })
+  }
+}
+
+#[cfg(any(feature = "json", feature = "cbor"))]
+fn inline_unwrap_operand<'a, 'b>(
+  ident: &Identifier<'a>,
+  args: Option<&'b GenericArgs<'a>>,
+) -> Option<&'b Type1<'a>> {
+  let [argument] = args?.args.as_slice() else {
+    return None;
+  };
+  (ident.ident == INLINE_UNWRAP).then_some(argument.arg.as_ref())
+}
+
+#[cfg(any(feature = "json", feature = "cbor"))]
+fn unwrapped_value_group<'a>(entry_type: Type<'a>) -> Group<'a> {
+  GroupEntry::ValueMemberKey {
+    #[cfg(feature = "ast-span")]
+    span: entry_type.span,
+    ge: Box::new(ValueMemberKeyEntry {
+      occur: None,
+      member_key: None,
+      entry_type,
+    }),
+    #[cfg(feature = "ast-comments")]
+    leading_comments: None,
+    #[cfg(feature = "ast-comments")]
+    trailing_comments: None,
+  }
+  .into()
+}
+
+#[cfg(feature = "cbor")]
+fn uses_map_group_repetition(
+  state: &ValidationState<'_>,
+  group: &Group<'_>,
+  min: usize,
+  max: Option<usize>,
+) -> bool {
+  min == 0
+    || ((min, max) != (1, Some(1))
+      && MapUnwrapReachability::in_choices(state, &group.group_choices))
+}
+
+#[cfg(any(feature = "json", feature = "cbor"))]
+fn repeated_named_unwrap_bounds(
+  state: &ValidationState<'_>,
+  entry: &GroupEntry<'_>,
+) -> Option<(usize, Option<usize>)> {
+  let GroupEntry::TypeGroupname { ge, .. } = entry else {
+    return None;
+  };
+  let bounds = occurrence_bounds(Some(ge.occur.as_ref()?.occur));
+  (bounds != (1, Some(1)) && MapUnwrapReachability::scan(state, std::iter::once(entry)))
+    .then_some(bounds)
+}
+
+/// A conservative scan for same-map unwraps, including generic arguments that
+/// substitution may move into group position. It does not instantiate ASTs.
+#[cfg(any(feature = "json", feature = "cbor"))]
+struct MapUnwrapReachability<'s, 'a> {
+  cddl: &'a CDDL<'a>,
+  entries: Vec<&'s GroupEntry<'a>>,
+  types: Vec<&'s Type1<'a>>,
+  visited: HashSet<String>,
+}
+
+#[cfg(any(feature = "json", feature = "cbor"))]
+impl<'s, 'a> MapUnwrapReachability<'s, 'a> {
+  fn in_choices(state: &'s ValidationState<'a>, choices: &'s [GroupChoice<'a>]) -> bool {
+    Self::scan(state, Self::entries(choices))
+  }
+
+  fn scan(
+    state: &'s ValidationState<'a>,
+    entries: impl Iterator<Item = &'s GroupEntry<'a>>,
+  ) -> bool {
+    let mut scan = Self {
+      cddl: state.cddl,
+      entries: entries.collect(),
+      types: state
+        .generic_rules
+        .iter()
+        .find(|rule| Some(rule.name) == state.eval_generic_rule)
+        .map_or_else(Vec::new, |rule| {
+          rule.args.iter().rev().take(rule.params.len()).collect()
+        }),
+      visited: HashSet::new(),
+    };
+    loop {
+      if let Some(entry) = scan.entries.pop() {
+        if scan.visit_entry(entry) {
+          return true;
+        }
+      } else if let Some(ty) = scan.types.pop() {
+        if scan.visit_type(ty) {
+          return true;
+        }
+      } else {
+        return false;
+      }
+    }
+  }
+
+  fn entries(choices: &'s [GroupChoice<'a>]) -> impl Iterator<Item = &'s GroupEntry<'a>> {
+    choices
+      .iter()
+      .flat_map(|choice| choice.group_entries.iter().map(|(entry, _)| entry))
+  }
+
+  fn visit_ref(&mut self, ident: &Identifier<'a>, args: Option<&'s GenericArgs<'a>>) {
+    self.types.extend(
+      args
+        .into_iter()
+        .flat_map(|args| args.args.iter().map(|arg| arg.arg.as_ref())),
+    );
+    if self.visited.insert(qualified_ident_key(ident)) {
+      if let Some(Rule::Group { rule, .. }) = rule_from_ident(self.cddl, ident) {
+        self.entries.push(&rule.entry);
+      }
+      for entry in group_choice_alternates_from_ident(self.cddl, ident) {
+        self.entries.push(entry);
+      }
+    }
+  }
+
+  fn visit_entry(&mut self, entry: &'s GroupEntry<'a>) -> bool {
+    match entry {
+      GroupEntry::ValueMemberKey { ge, .. } => return map_unwrap_operand(ge).is_some(),
+      GroupEntry::InlineGroup { group, .. } => {
+        self.entries.extend(Self::entries(&group.group_choices));
+      }
+      GroupEntry::TypeGroupname { ge, .. } => self.visit_ref(&ge.name, ge.generic_args.as_ref()),
+    }
+    false
+  }
+
+  fn visit_type(&mut self, ty: &'s Type1<'a>) -> bool {
+    if ty.operator.is_some() {
+      return false;
+    }
+    match &ty.type2 {
+      Type2::Unwrap { .. } => return true,
+      Type2::Typename {
+        ident,
+        generic_args,
+        ..
+      } => self.visit_ref(ident, generic_args.as_ref()),
+      Type2::ParenthesizedType { pt, .. } => {
+        self
+          .types
+          .extend(pt.type_choices.iter().map(|choice| &choice.type1));
+      }
+      _ => {}
+    }
+    false
+  }
+}
+
+#[cfg(any(feature = "json", feature = "cbor"))]
+fn needs_map_entry_count(state: &ValidationState<'_>, group: &Group<'_>) -> bool {
+  // An unwrap can contribute any number of entries; coverage checks the actual match.
+  state.is_ctrl_map_equality && !MapUnwrapReachability::in_choices(state, &group.group_choices)
+}
+
+#[cfg(any(feature = "json", feature = "cbor"))]
+struct MapUnwrap<'a> {
+  identity: String,
+  group: Option<Cow<'a, Group<'a>>>,
+  value: Option<Type<'a>>,
+  // Collected arms can still match, but a failed partial search is inconclusive.
+  limit: Option<&'static str>,
+}
+
+#[cfg(any(feature = "json", feature = "cbor"))]
+struct MapUnwrapExpansion<'a, 'w> {
+  pending: Vec<(Option<Cow<'a, Type1<'a>>>, usize, usize)>,
+  visited: HashMap<(String, usize), usize>,
+  remaining: usize,
+  limited: Option<&'static str>,
+  definitions: &'w MapUnwrapDefinitions<'a>,
+  work: &'w mut usize,
+}
+
+#[cfg(any(feature = "json", feature = "cbor"))]
+struct MapUnwrapScope<'a> {
+  marker: String,
+  eval: Option<&'a str>,
+}
+
+#[cfg(any(feature = "json", feature = "cbor"))]
+impl<'a> MapUnwrap<'a> {
+  fn keep_limit(result: Result<Arc<Self>, &'static str>) -> Result<Arc<Self>, &'static str> {
+    result.or_else(|reason| {
+      let Some(limit) = map_unwrap_limit_reason(reason) else {
+        return Err(reason);
+      };
+      Ok(Arc::new(Self {
+        identity: String::new(),
+        group: None,
+        value: None,
+        limit: Some(limit),
+      }))
+    })
+  }
+
+  fn from_sequence_entry(
+    state: &ValidationState<'a>,
+    ident: &Identifier<'a>,
+    args: Option<&GenericArgs<'a>>,
+    work: &MapUnwrapWork<'a>,
+  ) -> Result<Option<Arc<Self>>, &'static str> {
+    let target = Self::keep_limit(if let Some(operand) = inline_unwrap_operand(ident, args) {
+      work.resolve(
+        state.cddl,
+        ident,
+        std::slice::from_ref(operand),
+        MapUnwrapMode::Sequence,
+      )
+    } else {
+      args
+        .map(|args| resolved_generic_args(state, args))
+        .transpose()
+        .map_err(|()| "map unwrap generic argument resolution limit exceeded")
+        .and_then(|args| {
+          work.resolve(
+            state.cddl,
+            ident,
+            &args.unwrap_or_default(),
+            MapUnwrapMode::Sequence,
+          )
+        })
+    })?;
+    Ok((target.group.is_some() || target.limit.is_some()).then_some(target))
+  }
+
+  fn enter_sequence(
+    &self,
+    state: &mut ValidationState<'a>,
+    cursor: usize,
+  ) -> Result<Option<(&Group<'a>, MapUnwrapScope<'a>)>, &'static str> {
+    let location = &state.data_location;
+    let prefix = format!("#sequence-unwrap\0{}\0{location}\0", location.len());
+    let marker = format!("{prefix}{}\0{cursor}", self.identity);
+    if state.visited_rules.contains(&marker) {
+      return Ok(None);
+    }
+    if state
+      .visited_rules
+      .iter()
+      .filter(|rule| rule.starts_with(&prefix))
+      .take(MAX_MAP_UNWRAP_DEPTH)
+      .count()
+      == MAX_MAP_UNWRAP_DEPTH
+    {
+      return Err(MAP_UNWRAP_DEPTH_ERROR);
+    }
+    Ok(
+      self
+        .group
+        .as_deref()
+        .map(|group| (group, Self::enter(state, marker))),
+    )
+  }
+
+  fn from_entry(
+    state: &ValidationState<'a>,
+    entry: &ValueMemberKeyEntry<'a>,
+    work: &MapUnwrapWork<'a>,
+  ) -> Result<Option<Arc<Self>>, &'static str> {
+    let Some((ident, generic_args)) = map_unwrap_operand(entry) else {
+      return Ok(None);
+    };
+    let target = Self::keep_limit(
+      generic_args
+        .map(|args| resolved_generic_args(state, args))
+        .transpose()
+        .map_err(|()| "map unwrap generic argument resolution limit exceeded")
+        .and_then(|args| {
+          work.resolve(
+            state.cddl,
+            ident,
+            &args.unwrap_or_default(),
+            MapUnwrapMode::Map,
+          )
+        }),
+    )?;
+    if target.group.is_some() || target.limit.is_some() {
+      Ok(Some(target))
+    } else if ident.ident == INLINE_UNWRAP {
+      Err("map unwrap argument does not resolve to a group")
+    } else {
+      Ok(None)
+    }
+  }
+
+  fn resolve(
+    definitions: &MapUnwrapDefinitions<'a>,
+    work: &mut usize,
+    name: &Identifier<'a>,
+    args: &[Type1<'a>],
+    identity: String,
+    mode: MapUnwrapMode,
+  ) -> Result<Self, &'static str> {
+    let mut expansion = MapUnwrapExpansion {
+      pending: Vec::new(),
+      visited: HashMap::new(),
+      remaining: MAX_GENERIC_KEY_EXPANSION_SIZE,
+      limited: None,
+      definitions,
+      work,
+    };
+    let mut groups = Vec::new();
+    let mut values = Vec::new();
+    expansion.push_definition(name, args, 0, 0)?;
+    while let Some((choice, depth, inner_unwraps)) = expansion.pending.pop() {
+      // A later sequence arm cannot outrank one we could not resolve.
+      if mode == MapUnwrapMode::Sequence && expansion.limited.is_some() {
+        break;
+      }
+      let Some(choice) = choice else {
+        expansion.limited = Some("map unwrap generic substitution limit exceeded");
+        continue;
+      };
+      if choice.operator.is_some() {
+        if matches!(
+          choice.type2,
+          Type2::Map { .. }
+            | Type2::Array { .. }
+            | Type2::TaggedData { .. }
+            | Type2::Typename { .. }
+            | Type2::Unwrap { .. }
+            | Type2::ParenthesizedType { .. }
+        ) {
+          expansion.limited = Some("cannot unwrap an operand with an outer control operator");
+        }
+        continue;
+      }
+      match &choice.type2 {
+        Type2::Typename {
+          ident,
+          generic_args,
+          ..
+        }
+        | Type2::Unwrap {
+          ident,
+          generic_args,
+          ..
+        } => {
+          let args = generic_args
+            .iter()
+            .flat_map(|args| &args.args)
+            .map(|arg| normalize_generic_argument((*arg.arg).clone()))
+            .collect::<Vec<_>>();
+          let extra = usize::from(matches!(choice.type2, Type2::Unwrap { .. }));
+          expansion.push_definition(ident, &args, depth + 1, inner_unwraps + extra)?;
+        }
+        Type2::TaggedData { t, .. } if inner_unwraps > 0 => {
+          expansion.pending.extend(
+            t.type_choices
+              .iter()
+              .rev()
+              .map(|tc| (Some(Cow::Owned(tc.type1.clone())), depth, inner_unwraps - 1)),
+          );
+        }
+        _ => expansion.collect(choice, depth, inner_unwraps, mode, &mut groups, &mut values),
+      }
+    }
+    let group = match groups.len() {
+      0 | 1 => groups.pop(),
+      _ => Some(Cow::Owned(Group {
+        #[cfg(feature = "ast-span")]
+        span: groups[0].span,
+        group_choices: groups
+          .into_iter()
+          .flat_map(|group| group.into_owned().group_choices)
+          .collect(),
+      })),
+    };
+    Ok(Self {
+      identity,
+      group,
+      value: (!values.is_empty()).then_some(Type {
+        type_choices: values,
+        #[cfg(feature = "ast-span")]
+        span: args.first().map_or_else(Span::default, |arg| arg.span),
+      }),
+      limit: expansion.limited,
+    })
+  }
+
+  fn recursion_marker(&self, state: &ValidationState<'a>, claimed: usize) -> String {
+    format!("{}{}\0{claimed}", Self::marker_prefix(state), self.identity)
+  }
+
+  fn marker_prefix(state: &ValidationState<'a>) -> String {
+    let location = &state.data_location;
+    format!("{MAP_UNWRAP_MARKER}{}\0{location}\0", location.len())
+  }
+
+  fn at_depth_limit(state: &ValidationState<'a>) -> bool {
+    let prefix = Self::marker_prefix(state);
+    state
+      .visited_rules
+      .iter()
+      .filter(|rule| rule.starts_with(&prefix))
+      .take(MAX_MAP_UNWRAP_DEPTH)
+      .count()
+      == MAX_MAP_UNWRAP_DEPTH
+  }
+
+  fn enter(state: &mut ValidationState<'a>, marker: String) -> MapUnwrapScope<'a> {
+    state.visited_rules.insert(marker.clone());
+    MapUnwrapScope {
+      marker,
+      eval: state.eval_generic_rule.take(),
+    }
+  }
+}
+
+#[cfg(any(feature = "json", feature = "cbor"))]
+impl<'a> MapUnwrapExpansion<'a, '_> {
+  fn push_definition(
+    &mut self,
+    name: &Identifier<'a>,
+    args: &[Type1<'a>],
+    depth: usize,
+    inner_unwraps: usize,
+  ) -> Result<(), &'static str> {
+    if (!args.is_empty() || inner_unwraps != 0) && depth >= MAX_MAP_UNWRAP_DEPTH {
+      self.limited = Some("map unwrap generic alias depth limit exceeded");
+      return Ok(());
+    }
+    let name_key = qualified_ident_key(name);
+    let key = (generic_instantiation_key(&name_key, args), inner_unwraps);
+    if self
+      .visited
+      .get(&key)
+      .is_some_and(|&earlier| earlier <= depth)
+    {
+      return Ok(());
+    }
+    let Some(remaining) = self.remaining.checked_sub(key.0.len()) else {
+      // An argument-changing recursive arm must not discard finite siblings.
+      self.limited = Some("map unwrap alias expansion limit exceeded");
+      return Ok(());
+    };
+    if depth != 0 {
+      let Some(work) = self.work.checked_sub(1 + key.0.len() / 256) else {
+        self.limited = Some("map unwrap work limit exceeded");
+        return Ok(());
+      };
+      *self.work = work;
+    }
+    self.remaining = remaining;
+    self.visited.insert(key, depth);
+    if name.ident == INLINE_UNWRAP {
+      self.pending.extend(
+        args
+          .iter()
+          .cloned()
+          .map(|arg| (Some(Cow::Owned(arg)), depth, inner_unwraps)),
+      );
+      return Ok(());
+    }
+    let rules = self
+      .definitions
+      .get(&name_key)
+      .map_or(&[][..], Vec::as_slice);
+    let base = rules
+      .iter()
+      .copied()
+      .find(|rule| !rule.is_type_choice_alternate);
+    let inherited = base
+      .and_then(|rule| rule.generic_params.as_ref())
+      .or_else(|| rules.iter().find_map(|rule| rule.generic_params.as_ref()));
+    for ty in rules.iter().rev() {
+      let params = ty
+        .generic_params
+        .as_ref()
+        .or(inherited.filter(|_| ty.is_type_choice_alternate));
+      if params.map_or(0, |params| params.params.len()) != args.len() {
+        return Err("incorrect number of map unwrap generic arguments");
+      }
+      let bindings = params
+        .into_iter()
+        .flat_map(|params| params.params.iter().map(|param| param.param.ident))
+        .zip(args.iter().cloned())
+        .collect::<HashMap<_, _>>();
+      for choice in ty.value.type_choices.iter().rev() {
+        let choice = if bindings.is_empty() {
+          Some(Cow::Borrowed(&choice.type1))
+        } else if numeric_substitution_fits(&choice.type1, &bindings) {
+          Some(Cow::Owned(substitute_generic_params(
+            &choice.type1,
+            &bindings,
+          )))
+        } else {
+          None
+        };
+        self.pending.push((choice, depth, inner_unwraps));
+      }
+    }
+    if args.is_empty() && name.socket.is_none() && base.is_none() {
+      if let Some(type2) = crate::ast::tag_from_token(&lookup_ident(name.ident)) {
+        self.pending.push((
+          Some(Cow::Owned(Type1 {
+            type2,
+            operator: None,
+            #[cfg(feature = "ast-span")]
+            span: name.span,
+            #[cfg(feature = "ast-comments")]
+            comments_after_type: None,
+          })),
+          depth,
+          inner_unwraps,
+        ));
+      }
+    }
+    Ok(())
+  }
+
+  fn collect(
+    &mut self,
+    choice: Cow<'a, Type1<'a>>,
+    depth: usize,
+    inner_unwraps: usize,
+    mode: MapUnwrapMode,
+    groups: &mut Vec<Cow<'a, Group<'a>>>,
+    values: &mut Vec<TypeChoice<'a>>,
+  ) {
+    match (mode, &choice.type2) {
+      (MapUnwrapMode::Value, Type2::Map { .. } | Type2::Array { .. }) => {
+        values.push(TypeChoice {
+          type1: choice.into_owned(),
+          #[cfg(feature = "ast-comments")]
+          comments_before_type: None,
+          #[cfg(feature = "ast-comments")]
+          comments_after_type: None,
+        });
+      }
+      (MapUnwrapMode::Value, Type2::TaggedData { t, .. }) => {
+        values.extend(t.type_choices.iter().cloned());
+      }
+      (MapUnwrapMode::Sequence, Type2::TaggedData { t, .. }) => {
+        groups.push(Cow::Owned(unwrapped_value_group(t.clone())));
+      }
+      _ => self.collect_groups(choice, depth, inner_unwraps, groups),
+    }
+  }
+
+  fn collect_groups(
+    &mut self,
+    choice: Cow<'a, Type1<'a>>,
+    depth: usize,
+    inner_unwraps: usize,
+    groups: &mut Vec<Cow<'a, Group<'a>>>,
+  ) {
+    match choice {
+      Cow::Borrowed(choice) => match &choice.type2 {
+        Type2::Map { group, .. } | Type2::Array { group, .. } => groups.push(Cow::Borrowed(group)),
+        Type2::ParenthesizedType { pt, .. } => self.pending.extend(
+          pt.type_choices
+            .iter()
+            .rev()
+            .map(|tc| (Some(Cow::Borrowed(&tc.type1)), depth, inner_unwraps)),
+        ),
+        _ => (),
+      },
+      Cow::Owned(choice) => match choice.type2 {
+        Type2::Map { group, .. } | Type2::Array { group, .. } => groups.push(Cow::Owned(group)),
+        Type2::ParenthesizedType { pt, .. } => self.pending.extend(
+          pt.type_choices
+            .into_iter()
+            .rev()
+            .map(|tc| (Some(Cow::Owned(tc.type1)), depth, inner_unwraps)),
+        ),
+        _ => (),
+      },
+    }
+  }
+}
+
+#[cfg(any(feature = "json", feature = "cbor"))]
+impl<'a> MapUnwrapScope<'a> {
+  fn restore(self, state: &mut ValidationState<'a>) {
+    state.visited_rules.remove(&self.marker);
+    state.eval_generic_rule = self.eval;
+  }
 }
 
 /// Find non-group choice alternate rule from a given identifier
@@ -1234,6 +2076,26 @@ fn substitute_type2_params<'a>(
   }
   let mut substituted = t2.clone();
   match &mut substituted {
+    Type2::Unwrap {
+      ident,
+      generic_args,
+      ..
+    } if generic_args.is_none() => {
+      if let Some(arg) = param_binding(bindings, ident) {
+        // Named operands also need the unwrap resolver, not ordinary type validation.
+        *ident = Identifier::from(INLINE_UNWRAP);
+        *generic_args = Some(GenericArgs {
+          args: vec![GenericArg {
+            arg: Box::new(arg.clone()),
+            #[cfg(feature = "ast-comments")]
+            comments_before_type: None,
+            #[cfg(feature = "ast-comments")]
+            comments_after_type: None,
+          }],
+          ..GenericArgs::default()
+        });
+      }
+    }
     Type2::Typename {
       generic_args: Some(args),
       ..
@@ -2988,6 +3850,10 @@ pub struct ArraySeqCtx<'a, E> {
   /// recursive group rule references that would loop without consuming
   /// elements
   pub active_group_refs: Vec<(&'a str, usize)>,
+  /// An unresolved higher-priority match, not an ordinary sequence mismatch.
+  pub unwrap_limit: Option<&'static str>,
+  /// A retained arm matched only part of a limited expansion.
+  pub partial_unwrap_limit: Option<&'static str>,
 }
 
 impl<E> Default for ArraySeqCtx<'_, E> {
@@ -2995,11 +3861,23 @@ impl<E> Default for ArraySeqCtx<'_, E> {
     ArraySeqCtx {
       best_failure: None,
       active_group_refs: Vec::new(),
+      unwrap_limit: None,
+      partial_unwrap_limit: None,
     }
   }
 }
 
 impl<E> ArraySeqCtx<'_, E> {
+  fn coverage_limit(&self, matched: Option<usize>, len: usize) -> Option<&'static str> {
+    self.unwrap_limit.or_else(|| {
+      if matched == Some(len) {
+        None
+      } else {
+        self.partial_unwrap_limit
+      }
+    })
+  }
+
   /// Record a leaf failure at the given element index, keeping only the
   /// farthest one
   pub fn note_failure(&mut self, idx: usize, errors: Vec<E>) {
@@ -3109,6 +3987,104 @@ mod tests {
   #![cfg(not(target_arch = "wasm32"))]
 
   use super::*;
+
+  #[cfg(any(feature = "json", feature = "cbor"))]
+  #[test]
+  fn unwrap_attempts_keep_spent_work_but_clear_transient_diagnostics() {
+    let mut search = MapUnwrapDiagnostics {
+      remaining: 1,
+      ..MapUnwrapDiagnostics::default()
+    };
+    assert!(search.charge(1));
+    search.record(MAP_UNWRAP_DEPTH_ERROR, true);
+    search.omit_optional_attempt(None);
+    assert_eq!(search.blocked, None);
+    assert_eq!(search.partial, Some(MAP_UNWRAP_DEPTH_ERROR));
+
+    assert!(!search.charge(1));
+    search.record(MAP_UNWRAP_TRAVERSAL_ERROR, true);
+    search.fail_attempt();
+    assert_eq!(search.failed, Some(MAP_UNWRAP_TRAVERSAL_ERROR));
+    assert_eq!((search.blocked, search.partial), (None, None));
+    assert!(!search.charge(1));
+  }
+
+  #[cfg(any(feature = "json", feature = "cbor"))]
+  #[test]
+  fn unwrap_allowance_charges_expansions_but_not_cache_hits() {
+    let cddl = cddl_from_str(
+      "root = { ~left, ~right }\nleft = { a: int } / { b: int }\nright = { c: int }",
+      true,
+    )
+    .unwrap();
+    let Rule::Type { rule, .. } = &cddl.rules[0] else {
+      panic!("expected a root type");
+    };
+    let Type2::Map { group, .. } = &rule.value.type_choices[0].type1.type2 else {
+      panic!("expected a root map");
+    };
+    let state = ValidationState::new(
+      &cddl,
+      #[cfg(feature = "additional-controls")]
+      None,
+    );
+    let work = MapUnwrapWork::new(3);
+    let resolve = |index: usize| {
+      let GroupEntry::ValueMemberKey { ge, .. } = &group.group_choices[0].group_entries[index].0
+      else {
+        panic!("expected an unwrap member");
+      };
+      MapUnwrap::from_entry(&state, ge, &work)
+    };
+    let expanded = resolve(0).unwrap().unwrap();
+    assert!(expanded.group.is_some());
+    assert!(Arc::ptr_eq(&expanded, &resolve(0).unwrap().unwrap()));
+    assert_eq!(work.cache.lock().unwrap().remaining, 2);
+    work.cache.lock().unwrap().entries.clear();
+    assert!(resolve(0).unwrap().unwrap().group.is_some());
+    assert_eq!(work.cache.lock().unwrap().remaining, 1);
+    assert!(resolve(1).unwrap().unwrap().group.is_some());
+  }
+
+  #[cfg(any(feature = "json", feature = "cbor"))]
+  #[test]
+  fn borrowed_unwrap_groups_survive_reuse_beyond_the_owned_cache_capacity() {
+    let count = MAP_UNWRAP_CACHE_SIZE + 2;
+    let schema = (0..count)
+      .map(|index| format!("row{index} = {{ a: int }}\n"))
+      .collect::<String>();
+    let cddl = cddl_from_str(&schema, true).unwrap();
+    let names = cddl.rules.iter().map(|rule| match rule {
+      Rule::Type { rule, .. } => &rule.name,
+      _ => panic!("expected a row type"),
+    });
+    let work = MapUnwrapWork::new(count);
+    for _ in 0..2 {
+      for name in names.clone() {
+        assert!(work
+          .resolve(&cddl, name, &[], MapUnwrapMode::Map)
+          .unwrap()
+          .group
+          .is_some());
+      }
+    }
+  }
+
+  #[cfg(any(feature = "json", feature = "cbor"))]
+  #[test]
+  fn unwrap_allowance_charges_aliases_across_operands() {
+    let cddl = cddl_from_str("first = last\nsecond = last\nlast = { x: int }", true).unwrap();
+    let work = MapUnwrapWork::new(3);
+    let first = work
+      .resolve(&cddl, &Identifier::from("first"), &[], MapUnwrapMode::Map)
+      .unwrap();
+    assert!(first.group.is_some());
+    let second = work
+      .resolve(&cddl, &Identifier::from("second"), &[], MapUnwrapMode::Map)
+      .unwrap();
+    assert!(second.group.is_none());
+    assert_eq!(second.limit, Some("map unwrap work limit exceeded"));
+  }
 
   fn numeric_test_state<'a>(cddl: &'a CDDL<'a>) -> ValidationState<'a> {
     ValidationState::new(

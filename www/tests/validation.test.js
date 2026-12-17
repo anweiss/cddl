@@ -93,6 +93,20 @@ describe('real WASM instance validation', () => {
     expect(isCborSupported(wasmModule)).toBe(true);
     expect(isCborSupported(undefined)).toBe(false);
   });
+  it('does not report an incomplete CBOR search as a mismatch', () => {
+    const detail = 'CBOR validation incomplete: map unwrap recursion limit exceeded';
+    const result = validate({
+      kind: 'cbor',
+      text: '01',
+      wasmModule: {
+        validate_cbor_from_slice() {
+          throw new Error(detail);
+        },
+      },
+    });
+    expect(result.title).toBe('Validation incomplete');
+    expect(result.failures).toEqual([detail]);
+  });
   it('supports legacy validator signatures without hiding constraint failures', () => {
     const legacy = vi.fn((...args) => {
       if (args.length === 3) throw new TypeError('legacy arity');
