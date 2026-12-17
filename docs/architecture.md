@@ -156,7 +156,8 @@ CBOR tracks physical pair ownership in an index and charges repeated group
 attempts and batched member passes by the number of pairs before copying or
 scanning the map. Reassignment during a repeated group also charges for
 the claim graph. Ordinary CBOR maps without unwrap choices are metered too.
-Rollback does not refund that work.
+JSON batches eligible unwrapped members in the same way and meters repeated
+group checkpoints and key scans. Rollback does not refund that work.
 An optional attempt cut short by an unwrap limit can be omitted if the
 remaining members cover the map. If no alternative can establish a result, `MapUnwrapLimit`
 reports the incomplete search separately from a schema mismatch. A limited

@@ -1851,6 +1851,10 @@ impl<'a> JSONValidator<'a> {
     occurrence: &Occurrence<'a>,
   ) -> Result {
     let prior_occurrence = self.state.occurrence;
+    let required = occurrence_bounds(Some(occurrence.occur)).0 != 0;
+    if !self.charge_map_group_pass(required) {
+      return Ok(());
+    }
     let Value::Object(object) = self.json.as_ref() else {
       return Ok(());
     };
@@ -1914,13 +1918,7 @@ impl<'a> JSONValidator<'a> {
       self.record_unwrap_diagnostic(MAP_UNWRAP_DEPTH_ERROR, min != 0);
       return Ok(());
     }
-    if self.map_choice_search.as_ref().is_some_and(|search| {
-      !search
-        .lock()
-        .expect("map choice search lock")
-        .unwrap_diagnostics
-        .charge(1)
-    }) {
+    if !self.charge_map_work(1) {
       self.record_unwrap_diagnostic(MAP_UNWRAP_TRAVERSAL_ERROR, min != 0);
       return Ok(());
     }
@@ -1929,9 +1927,38 @@ impl<'a> JSONValidator<'a> {
     }
     let _depth = self.enter_map_rule()?;
     let scope = MapUnwrap::enter(&mut self.state, marker);
-    let result = self.visit_map_group_repetitions(min, max, |v| v.visit_group(group));
+    let result = if let (Some(occurrence), Some(member)) = (
+      occurrence.filter(|_| max.is_none()),
+      self.batchable_map_member(group, None, self, 0),
+    ) {
+      self.visit_batched_map_member(member, occurrence)
+    } else {
+      self.visit_map_group_repetitions(min, max, |v| v.visit_group(group))
+    };
     scope.restore(&mut self.state);
     result
+  }
+
+  fn charge_map_work(&self, units: usize) -> bool {
+    self.map_choice_search.as_ref().is_none_or(|search| {
+      search
+        .lock()
+        .expect("map choice search lock")
+        .unwrap_diagnostics
+        .charge(units)
+    })
+  }
+
+  fn charge_map_group_pass(&mut self, required: bool) -> bool {
+    let units = self
+      .json
+      .as_object()
+      .map_or(1, |object| object.len().max(1));
+    if self.charge_map_work(units) {
+      return true;
+    }
+    self.record_unwrap_diagnostic(MAP_GROUP_TRAVERSAL_ERROR, required);
+    false
   }
 
   fn record_unwrap_diagnostic(&mut self, reason: &'static str, blocking: bool) {
@@ -1990,10 +2017,18 @@ impl<'a> JSONValidator<'a> {
     F: FnMut(&mut Self) -> Result,
   {
     let prior_occurrence = self.state.occurrence;
+    let repeating = !matches!(max, Some(0 | 1));
+    if repeating && !self.charge_map_group_pass(min != 0) {
+      return Ok(());
+    }
     // The occurrence repeats complete groups, not each member inside the group.
     let group_checkpoint = self.map_checkpoint();
     let mut count = 0;
     while max.is_none_or(|max| count < max) {
+      if repeating && count != 0 && !self.charge_map_group_pass(count < min) {
+        self.state.occurrence = prior_occurrence;
+        return Ok(());
+      }
       let checkpoint = self.map_checkpoint();
       let consumed = self.claimed_map_key_count();
       let prior_block = self.unwrap_block();
@@ -4944,12 +4979,8 @@ impl<'a> Visitor<'a, '_, Error> for JSONValidator<'a> {
             && (is_ident_string_data_type(self.state.cddl, ident)
               || is_ident_any_type(self.state.cddl, ident))
           {
-            if let Some((k, v)) = o.iter().find(|(k, _)| {
-              !self
-                .validated_keys
-                .as_ref()
-                .is_some_and(|keys| keys.contains(*k))
-            }) {
+            let claimed: HashSet<_> = self.validated_keys.iter().flatten().collect();
+            if let Some((k, v)) = o.iter().find(|(k, _)| !claimed.contains(*k)) {
               self
                 .validated_keys
                 .get_or_insert(vec![k.clone()])
@@ -4986,12 +5017,8 @@ impl<'a> Visitor<'a, '_, Error> for JSONValidator<'a> {
             && (is_ident_string_data_type(self.state.cddl, ident)
               || is_ident_any_type(self.state.cddl, ident))
           {
-            if let Some((k, v)) = o.iter().find(|(k, _)| {
-              !self
-                .validated_keys
-                .as_ref()
-                .is_some_and(|keys| keys.contains(*k))
-            }) {
+            let claimed: HashSet<_> = self.validated_keys.iter().flatten().collect();
+            if let Some((k, v)) = o.iter().find(|(k, _)| !claimed.contains(*k)) {
               self
                 .validated_keys
                 .get_or_insert(vec![k.clone()])
@@ -5026,13 +5053,11 @@ impl<'a> Visitor<'a, '_, Error> for JSONValidator<'a> {
           if is_ident_string_data_type(self.state.cddl, ident)
             || is_ident_any_type(self.state.cddl, ident)
           {
+            let claimed: HashSet<_> = self.validated_keys.iter().flatten().collect();
             let map_entry_candidates = o
               .iter()
-              .filter_map(|(k, v)| match &self.validated_keys {
-                Some(keys) if !keys.contains(k) => Some((k.clone(), v.clone())),
-                Some(_) => None,
-                None => Some((k.clone(), v.clone())),
-              })
+              .filter(|(key, _)| !claimed.contains(*key))
+              .map(|(key, value)| (key.clone(), value.clone()))
               .collect::<Vec<_>>();
 
             self.map_entry_candidates = Some(map_entry_candidates);
