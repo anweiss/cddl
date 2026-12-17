@@ -1174,12 +1174,9 @@ impl<'a> CBORValidator<'a> {
     };
     let (min, max) = occurrence_bounds(self.state.occurrence);
     let single_cut = max == Some(1) && self.state.is_cut_present;
-    let maps_only = matches!(control, ControlOperator::EQ | ControlOperator::NE);
     let mut candidates = Vec::new();
     for (index, (key, value)) in entries.iter().enumerate() {
-      if (maps_only && !matches!(key, Value::Map(_)))
-        || !Self::is_unconsumed_map_entry(index, &self.claimed_map_entries)
-      {
+      if !Self::is_unconsumed_map_entry(index, &self.claimed_map_entries) {
         continue;
       }
       let (matched, incomplete) =
@@ -1223,6 +1220,10 @@ impl<'a> CBORValidator<'a> {
   where
     cbor::Error<T>: From<cbor::Error<std::io::Error>>,
   {
+    if matches!(control, ControlOperator::EQ | ControlOperator::NE) && !matches!(key, Value::Map(_))
+    {
+      return Ok((false, None));
+    }
     let mut probe = self.new_with_recursion_state(key.clone());
     probe.state.data_location = key_probe_location(&self.state.data_location, key);
     match control {
@@ -1264,9 +1265,6 @@ impl<'a> CBORValidator<'a> {
         return Ok(false);
       };
       let (key, value) = &entries[index];
-      if !matches!(key, Value::Map(_)) {
-        continue;
-      }
       let (matched, incomplete) =
         self.probe_map_control_key::<T>(key, target, controller, control)?;
       self.omitted_map_limit = self.omitted_map_limit.or(incomplete);

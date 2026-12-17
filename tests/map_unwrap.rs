@@ -142,6 +142,31 @@ fn cbor_map_key_conjunction_matches_both_operands_on_one_pair() {
 }
 
 #[test]
+fn cbor_conjunction_cut_can_reclaim_an_array_key() {
+  use ciborium::value::Value;
+
+  let key = Value::Array(vec![Value::Integer(0.into())]);
+  for control in [".and", ".within"] {
+    let schema = format!("r = {{ any => any, ([uint] {control} [uint]) ^ => tstr }}");
+    for (value, valid) in [(Value::Text("ok".into()), true), (Value::Bool(true), false)] {
+      let map = Value::Map(vec![
+        (key.clone(), value),
+        (Value::Bool(false), Value::Bool(true)),
+      ]);
+      let mut bytes = Vec::new();
+      ciborium::into_writer(&map, &mut bytes).unwrap();
+      let result = cddl::validate_cbor_from_slice(
+        &schema,
+        &bytes,
+        #[cfg(feature = "additional-controls")]
+        None,
+      );
+      assert_eq!(result.is_ok(), valid, "{schema}: {result:?}");
+    }
+  }
+}
+
+#[test]
 fn negated_map_choices_require_complete_coverage() {
   for controller in [
     "{ a: int // a: int, b: 2 }",
@@ -1062,19 +1087,20 @@ fn generic_unwrap_keeps_prelude_tag_payloads() {
     check(&sequence, "[false,true]", false);
   }
 
-  #[test]
-  fn sequence_unwrap_distinguishes_generic_arguments_and_prelude_priority() {
-    let schema = "r = box<m<int>>\nbox<T> = [~T]\nm<T> = [T] / [~m<[T]>]";
-    for data in ["[1]", "[[1]]", "[[[1]]]"] {
-      check(schema, data, true);
-    }
-    let schema = "r = box<tdate>\nbox<T> = [~T, bool]\ntdate /= [tstr, tstr]";
-    check(schema, r#"["a",true]"#, true);
-    check(schema, r#"["a","b",true]"#, false);
-  }
   let schema = "r = box<tdate>\nbox<T> = [~T, bool]\ntdate /= [int]";
   check(schema, "[1,true]", true);
   check(schema, r#"["plain payload",true]"#, true);
+}
+
+#[test]
+fn sequence_unwrap_distinguishes_generic_arguments_and_prelude_priority() {
+  let schema = "r = box<m<int>>\nbox<T> = [~T]\nm<T> = [T] / [~m<[T]>]";
+  for data in ["[1]", "[[1]]", "[[[1]]]"] {
+    check(schema, data, true);
+  }
+  let schema = "r = box<tdate>\nbox<T> = [~T, bool]\ntdate /= [tstr, tstr]";
+  check(schema, r#"["a",true]"#, true);
+  check(schema, r#"["a","b",true]"#, false);
 }
 
 #[test]
