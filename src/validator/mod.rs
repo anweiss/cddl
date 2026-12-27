@@ -1692,22 +1692,18 @@ pub(crate) fn choice_member_key_for_depth<'e, 'a>(
   };
   let (alternatives, acyclic) = member_key_type_alternatives_for_depth(state, t1, key_depth);
   // A cut recursive reference must not reach the scalar path, which follows
-  // it without end, even when a single alternative remains. A control over a
-  // choice (`(int / tstr) .and any`) also matches each key on its own, by
-  // probing the complete constrained type. So does a range (`10..20`), which
-  // constrains each key, not the map. A generic instantiation (`k<int>`),
-  // even behind an alias or parentheses, validates in a child that cannot
-  // relay its key matches, so it also uses its expanded alternatives.
+  // it without end, even when a single alternative remains. A range
+  // (`10..20`) or a control operator (`uint .ge 1`) constrains each key, not
+  // the map, so it also matches each key on its own by probing the complete
+  // constrained type. A generic instantiation (`k<int>`), even behind an
+  // alias or parentheses, validates in a child that cannot relay its key
+  // matches, so it also uses its expanded alternatives.
   let choice = alternatives.len() > 1
     || !acyclic
     || key_reaches_generic_instantiation(state, t1, &mut HashSet::new())
-    || alternatives.first().is_some_and(|alternative| {
-      control_targets_choice(state, alternative)
-        || matches!(
-          alternative.operator.as_ref().map(|o| &o.operator),
-          Some(RangeCtlOp::RangeOp { .. })
-        )
-    });
+    || alternatives
+      .first()
+      .is_some_and(|alternative| alternative.operator.is_some());
   choice.then_some((t1.as_ref(), alternatives, *is_cut))
 }
 
@@ -1767,20 +1763,6 @@ pub(crate) fn choice_member_occurrence(
   (occurrence, min, max)
 }
 
-/// Whether a type carries a control operator whose target is a choice.
-fn control_targets_choice(state: &ValidationState, t1: &Type1) -> bool {
-  let Some(operator) = &t1.operator else {
-    return false;
-  };
-  if matches!(operator.operator, RangeCtlOp::RangeOp { .. }) {
-    return false;
-  }
-  let mut target = t1.clone();
-  target.operator = None;
-  let (alternatives, acyclic) = member_key_type_alternatives(state, &target);
-  alternatives.len() > 1 || !acyclic
-}
-
 /// How often a generic alias that recurses with changing arguments
 /// (`k<T> = T / k<[T]>`) is unrolled at least when expanding member-key
 /// alternatives. Deeper keys raise the limit to their own nesting depth, up
@@ -1837,17 +1819,11 @@ fn param_binding<'m, 'a>(
 /// name chain so recursive paths stop, and caches acyclic expansions by name:
 /// an alias subgraph shared by many paths is expanded once, so DAG-shaped
 /// alias hierarchies stay linear instead of exponential.
-pub(crate) fn member_key_type_alternatives<'a>(
-  state: &ValidationState<'a>,
-  key_type: &Type1<'a>,
-) -> (Vec<Type1<'a>>, bool) {
-  member_key_type_alternatives_for_depth(state, key_type, 0)
-}
-
-/// Member-key alternatives for keys nested up to `key_depth` levels deep.
-/// Recursion that wraps its argument (`k<T> = T / k<[T]>`) adds a level per
-/// unrolling, so unrolling past the deepest key keeps keys up to the depth
-/// limit reachable without unbounded expansion.
+///
+/// `key_depth` is how deeply the map's keys nest. Recursion that wraps its
+/// argument (`k<T> = T / k<[T]>`) adds a level per unrolling, so unrolling
+/// past the deepest key keeps keys up to the depth limit reachable without
+/// unbounded expansion.
 pub(crate) fn member_key_type_alternatives_for_depth<'a>(
   state: &ValidationState<'a>,
   key_type: &Type1<'a>,
