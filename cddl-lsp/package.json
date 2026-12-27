@@ -128,7 +128,7 @@
     "esbuild-loader": "^4.5.0",
     "merge-options": "^3.0.4",
     "rimraf": "^6.1.5",
-    "typescript": "^7.0.2",
+    "typescript": "^7.1.2",
     "webpack": "^5.114.1",
     "webpack-cli": "^7.3.3"
   },
