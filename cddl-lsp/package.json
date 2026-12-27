@@ -129,7 +129,7 @@
     "merge-options": "^3.0.4",
     "rimraf": "^6.1.5",
     "typescript": "^7.0.2",
-    "webpack": "^5.113.0",
+    "webpack": "^5.114.1",
     "webpack-cli": "^7.3.3"
   },
   "overrides": {
