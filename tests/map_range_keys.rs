@@ -41,3 +41,22 @@ fn cbor_range_keys_apply_to_each_key() {
   check_cbor(schema, "a2000a0a01", true);
   check_cbor(schema, "a2000a181501", false);
 }
+
+#[cfg(feature = "cbor")]
+#[cfg_attr(target_arch = "wasm32", wasm_bindgen_test::wasm_bindgen_test)]
+#[cfg_attr(not(target_arch = "wasm32"), test)]
+fn cbor_optional_and_repeated_range_keys() {
+  let schema = "test = { ? 1: tstr, ? (2..5) => any, * 6..9 => any }";
+  for hex in [
+    "a0",
+    "a1016454657374",
+    "a1026454657374",
+    "a1066454657374",
+    "a305f606f609f6",
+  ] {
+    check_cbor(schema, hex, true);
+  }
+  for hex in ["a10af6", "a201f602f6", "a202f603f6"] {
+    check_cbor(schema, hex, false);
+  }
+}

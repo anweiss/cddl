@@ -45,6 +45,25 @@ fn cbor_type_choice_keys_match_each_alternative() {
 #[cfg(feature = "cbor")]
 #[cfg_attr(target_arch = "wasm32", wasm_bindgen_test::wasm_bindgen_test)]
 #[cfg_attr(not(target_arch = "wasm32"), test)]
+fn cbor_optional_and_repeated_literal_choice_keys() {
+  let schema = "test = { ? 1: tstr, ? (2 / 3 / 4 / 5) => any, * (6 / 7 / 8 / 9) => any }";
+  for hex in [
+    "a0",
+    "a1016454657374",
+    "a1026454657374",
+    "a1066454657374",
+    "a305f606f609f6",
+  ] {
+    check_cbor(schema, hex, true);
+  }
+  for hex in ["a10af6", "a201f602f6", "a202f603f6"] {
+    check_cbor(schema, hex, false);
+  }
+}
+
+#[cfg(feature = "cbor")]
+#[cfg_attr(target_arch = "wasm32", wasm_bindgen_test::wasm_bindgen_test)]
+#[cfg_attr(not(target_arch = "wasm32"), test)]
 fn cbor_type_choice_keys_preserve_occurrences() {
   for occurrence in ["", "?", "+", "1*1"] {
     let schema = format!("m = {{ {occurrence} (int / tstr) => uint }}");
